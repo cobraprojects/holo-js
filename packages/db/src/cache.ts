@@ -1559,6 +1559,10 @@ export function inferAutomaticQueryCacheDependencies(
       const values = findExactPrimaryKeyValues(plan.predicates, primaryKey)
       if (values.length && values.every(value => value !== undefined && !queryTextMayMatchOtherValues(primaryKey, value, textMatching))) {
         const dependencies = new Set(values.map(value => createTableRowCacheDependency(connectionName, plan.source.tableName, primaryKey, value)!))
+        for (const value of values) {
+          const dependency = createTablePredicateCacheDependency(connectionName, plan.source.tableName, primaryKey, value)
+          if (dependency) dependencies.add(dependency)
+        }
         dependencies.add(createTableRowWildcardCacheDependency(connectionName, plan.source.tableName))
         return Object.freeze([...dependencies])
       }
