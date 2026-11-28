@@ -3,7 +3,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import { configureCacheRuntime, resetCacheRuntime } from '../../cache/src'
 import { DB, clearGeneratedTables, column, registerGeneratedTables } from '../src'
 import { defineTable } from './support/internal'
-import { openDatabase } from './support/database'
+import { openDatabase, postgresIntegration } from './support/database'
 
 type Driver = 'sqlite' | 'postgres' | 'mysql'
 
@@ -124,4 +124,60 @@ describe.skipIf(process.env.HOLO_POSTGRES_INTEGRATION !== '1')('update cache inv
 
 describe.skipIf(process.env.HOLO_MYSQL_INTEGRATION !== '1')('update cache invalidation by primary key on mysql', () => {
   registerUpdateKeyScenarios('mysql')
+})
+
+it.skipIf(!postgresIntegration)('refreshes a cached UUID list after a PostgreSQL update uses another spelling', async () => {
+  const { db, schema } = await openDatabase('postgres')
+  const name = `uuid_keys_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  const table = defineTable(name, { id: column.uuid().primaryKey(), label: column.string() })
+  await schema.createTable(name, columns => { columns.uuid('id').primaryKey(); columns.string('label') })
+  configureCacheRuntime({ config: { default: 'memory', drivers: { memory: { driver: 'memory' } } } })
+  onTestFinished(async () => {
+    resetCacheRuntime()
+    await schema.dropTable(name)
+  })
+  const id = 'abcdef01-2345-6789-abcd-ef0123456789'
+  await db.table(table).insert({ id, label: 'first' })
+  const read = () => db.table(table).whereIn('id', [id.toUpperCase()]).cache(60).value('label')
+  expect(await read()).toBe('first')
+  await db.table(table).where('id', id).update({ label: 'changed' })
+  expect(await read()).toBe('changed')
+})
+
+it.skipIf(!postgresIntegration)('refreshes a cached timestamp after a PostgreSQL list update binds a Date', async () => {
+  const { db, schema } = await openDatabase('postgres')
+  const name = `time_keys_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  const table = defineTable(name, { id: column.timestamp().primaryKey(), label: column.string() })
+  await schema.createTable(name, columns => { columns.timestamp('id').primaryKey(); columns.string('label') })
+  configureCacheRuntime({ config: { default: 'memory', drivers: { memory: { driver: 'memory' } } } })
+  onTestFinished(async () => {
+    resetCacheRuntime()
+    await schema.dropTable(name)
+  })
+  const stamp = '2025-01-01 00:00:00+00'
+  await db.table(name).insert({ id: stamp, label: 'first' })
+  const read = () => db.table(name).where('id', stamp).cache(60).value('label')
+  expect(await read()).toBe('first')
+  await db.table(table).whereIn('id', [new Date('2025-01-01T00:00:00Z')]).update({ label: 'changed' })
+  expect(await read()).toBe('changed')
+})
+
+it.skipIf(!postgresIntegration).each([
+  { type: 'text', parameter: Buffer.from('abc') },
+  { type: 'char(4)', parameter: 'abc ' },
+])('refreshes a cached PostgreSQL $type lookup after an equivalent key is updated', async ({ type, parameter }) => {
+  const { db, schema } = await openDatabase('postgres')
+  const name = `text_keys_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  const table = defineTable(name, { id: column.text().primaryKey(), label: column.string() })
+  await db.queryCompiled({ sql: `CREATE TABLE ${name} (id ${type} PRIMARY KEY, label text)`, source: 'schema' })
+  configureCacheRuntime({ config: { default: 'memory', drivers: { memory: { driver: 'memory' } } } })
+  onTestFinished(async () => {
+    resetCacheRuntime()
+    await schema.dropTable(name)
+  })
+  await db.table(table).insert({ id: 'abc', label: 'first' })
+  const read = () => db.table(table).whereIn('id', [parameter]).cache(60).value('label')
+  expect(await read()).toBe('first')
+  await db.table(table).where('id', 'abc').update({ label: 'changed' })
+  expect(await read()).toBe('changed')
 })

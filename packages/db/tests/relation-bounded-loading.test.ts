@@ -357,6 +357,24 @@ describe('bounded relation loading', () => {
     expect(parents.get(same)).toBe('second')
   })
 
+  it('loads a text minimum for a parent with 33,000 SQLite JSON relation keys', async () => {
+    const db = openSQLite()
+    const users = defineTable('users', { id: column.id() })
+    const docs = defineTable('docs', { key: column.json<number[]>().primaryKey(), label: column.string() })
+    const links = defineTable('links', { user_id: column.integer(), doc_key: column.json<number[]>() })
+    await createTestTable(db, users)
+    await createTestTable(db, docs)
+    await createTestTable(db, links)
+    await db.table(users).insert({ id: 1 })
+    await db.executeCompiled({ sql: `WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 33000)
+      INSERT INTO docs SELECT json_array(i), CASE WHEN i = 33000 THEN 'first' ELSE 'last' END FROM seq`, source: 'mutation' })
+    await db.executeCompiled({ sql: 'INSERT INTO links SELECT 1, key FROM docs', source: 'mutation' })
+    const Doc = defineModelFromTable(docs)
+    const User = defineModelFromTable(users, { relations: { docs: belongsToMany(() => Doc, links, 'user_id', 'doc_key', 'id', 'key') } })
+    const user = await User.findOrFail(1)
+    expect((await user.loadMin('docs', 'label')).toAttributes().docs_min_label).toBe('first')
+  })
+
   it('returns one row per stored JSON primary key on SQLite when equal object keys fall into different findMany chunks', async () => {
     const db = openSQLite()
     const docs = defineTable('docs', { key: column.json<number[]>().primaryKey(), label: column.string() })

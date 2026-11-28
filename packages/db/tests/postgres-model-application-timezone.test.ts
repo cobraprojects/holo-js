@@ -19,6 +19,43 @@ async function withAppTimezone<T>(timeZone: string, callback: () => Promise<T>):
 }
 
 describe.skipIf(process.env.HOLO_POSTGRES_INTEGRATION !== '1')('@holo-js/db-postgres Date writes in app.timezone', () => {
+  it('matches only the requested instant in a large timestamp key list during a clock rollback', async () => {
+    await withAppTimezone('America/New_York', async () => {
+      const adapter = createPostgresAdapter({ config: { ...postgresTestConnection(), options: '-c timezone=America/New_York' } })
+      const table = `holo_pg_keys_${randomUUID().replaceAll('-', '')}`
+      try {
+        await adapter.execute(`CREATE TABLE ${table} (at TIMESTAMPTZ PRIMARY KEY, label TEXT NOT NULL)`)
+        await adapter.execute(`INSERT INTO ${table} VALUES ('2025-11-02 01:30-04', 'first'), ('2025-11-02 01:30-05', 'second')`)
+        configureDB(createConnectionManager({ defaultConnection: 'default', connections: { default: { adapter, dialect: createDialect('postgres') } } }))
+        const Slot = defineModel(defineGeneratedTable(table, { at: column.timestamp().primaryKey(), label: column.string() }), { timestamps: false })
+        const key = '2025-11-02T01:30:00-04:00'
+        expect(await Slot.query().whereKey(Array.from({ length: 257 }, () => key)).pluck('label')).toEqual(['first'])
+      } finally {
+        resetDB()
+        await adapter.execute(`DROP TABLE IF EXISTS ${table}`)
+        await adapter.disconnect()
+      }
+    })
+  })
+
+  it('renders a large text key lookup as executable SQL with its original key values', async () => {
+    const table = `holo_pg_text_keys_${randomUUID().replaceAll('-', '')}`
+    const adapter = createPostgresAdapter({ config: postgresTestConnection() })
+    try {
+      await adapter.execute(`CREATE TABLE ${table} (id TEXT PRIMARY KEY)`)
+      const key = "comma, brace} quote'\" slash\\"
+      await adapter.execute(`INSERT INTO ${table} VALUES ($1), ('NULL')`, [key])
+      configureDB(createConnectionManager({ defaultConnection: 'default', connections: { default: { adapter, dialect: createDialect('postgres') } } }))
+      const Item = defineModel(defineGeneratedTable(table, { id: column.string().primaryKey() }), { timestamps: false })
+      const keys = [null, key, ...Array.from({ length: 255 }, (_, index) => String(index))]
+      expect((await adapter.query(Item.query().whereKey(keys).toRawSql())).rows).toEqual([{ id: key }])
+    } finally {
+      resetDB()
+      await adapter.execute(`DROP TABLE IF EXISTS ${table}`)
+      await adapter.disconnect()
+    }
+  })
+
   it('writes Date values through a typed model as app.timezone wall-clock time and reads back the same instant', async () => {
     await withAppTimezone('America/New_York', async () => {
       const adapter = createPostgresAdapter({ config: { ...postgresTestConnection(), max: 2 } })

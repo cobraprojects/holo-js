@@ -160,7 +160,28 @@ function createRealtimeDefinitionTreePlugin(rootDir: string): { apply(compiler: 
   }
 }
 
+type WebpackExternalRequest = {
+  readonly request?: string
+  readonly context: string
+  getResolve(): (context: string, request: string) => Promise<string | false>
+}
+
+function dbRuntimeExternal(projectRoot: string) {
+  const projectRequire = createRequire(join(projectRoot, 'package.json'))
+  return async ({ request, context, getResolve }: WebpackExternalRequest): Promise<string | undefined> => {
+    if (request !== '@holo-js/db') return
+    try {
+      const issuerEntry = await getResolve()(context, request)
+      return issuerEntry === projectRequire.resolve(request) ? 'commonjs @holo-js/db' : undefined
+    } catch {
+      return
+    }
+  }
+}
+
 type WebpackConfigContext = {
+  readonly dir: string
+  readonly nextRuntime?: string
   readonly isServer: boolean
   readonly [key: string]: unknown
 }
@@ -370,6 +391,10 @@ export function withHolo<TConfig extends NextConfig>(nextConfig: TConfig = {} as
     },
     webpack(config, context) {
       const nextWebpackConfig = userWebpack?.(config, context) ?? config
+      if (context.nextRuntime === 'nodejs') {
+        const externals = nextWebpackConfig.externals ?? []
+        nextWebpackConfig.externals = [...(Array.isArray(externals) ? externals : [externals]), dbRuntimeExternal(context.dir)]
+      }
       if (hasRealtime) {
         assertRealtimeDefinitionTree(process.cwd())
         nextWebpackConfig.plugins = [...(nextWebpackConfig.plugins ?? []), createRealtimeDefinitionTreePlugin(process.cwd())]

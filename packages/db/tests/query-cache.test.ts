@@ -101,6 +101,32 @@ describe('native database and cache integration', () => {
     expect(await query.get()).toEqual([])
   })
 
+  it('reuses a cached large whereKey lookup until a matching row changes', async () => {
+    const User = defineModelFromTable(users, { timestamps: false })
+    const keys = Array.from({ length: 257 }, (_, index) => index + 2)
+    const query = User.query().whereKey(keys).orderBy('id').cache(60)
+    expect(await query.pluck('name')).toEqual(['Ben'])
+
+    await DB.table(users).where('id', 1).update({ name: 'Outside' })
+    queries.length = 0
+    expect(await query.pluck('name')).toEqual(['Ben'])
+    expect(queries.filter(entry => entry.sql.startsWith('SELECT'))).toHaveLength(0)
+
+    await DB.table(users).where('id', 2).update({ name: 'Changed' })
+    expect(await query.pluck('name')).toEqual(['Changed'])
+  })
+
+  it.each([Uint8Array, Int8Array])('refreshes a cached binary key when an update binds the same bytes through $name', async (View) => {
+    const files = defineTable('files', { id: column.blob().primaryKey(), name: column.string() })
+    await createSchemaService(db).createTable('files', table => { table.blob('id').primaryKey(); table.string('name') })
+    const id = Buffer.from([1, 2])
+    await db.table(files).insert({ id, name: 'first' })
+    const query = db.table(files).where('id', id).cache(60)
+    expect(await query.value('name')).toBe('first')
+    await db.table('files').whereIn('id', [View.of(0, 1, 2, 3).subarray(1, 3)]).update({ name: 'changed' })
+    expect(await query.value('name')).toBe('changed')
+  })
+
   it('invalidates a cached toQuery integer key list above 256 keys after a write', async () => {
     await DB.table(users).insert(Array.from({ length: 300 }, (_, index) => ({
       name: `bulk ${index}`, status: 'active', score: index, settings: null, created_at: null,

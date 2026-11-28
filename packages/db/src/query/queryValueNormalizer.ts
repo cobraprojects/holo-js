@@ -1,3 +1,4 @@
+import { toUSVString } from 'node:util'
 import { SecurityError, SerializationError } from '../core/errors'
 import { NumericAdjustment } from './NumericAdjustment'
 import { booleanStorageValue, normalizeDialectWriteValue } from '../schema/normalization'
@@ -18,8 +19,10 @@ export function normalizeQueryWriteValue(
 ): unknown {
   if (value instanceof NumericAdjustment) return value
   const column = table?.columns[columnName]
-  if (!column) return normalizeDefinitionlessValue(driver, value)
-  return normalizeDialectWriteValue(driver as SchemaDialectName, column as AnyColumnDefinition, value)
+  const normalized = column
+    ? normalizeDialectWriteValue(driver as SchemaDialectName, column as AnyColumnDefinition, value)
+    : normalizeDefinitionlessValue(driver, value)
+  return typeof normalized === 'string' ? toUSVString(normalized) : normalized
 }
 
 function normalizeDefinitionlessValue(driver: string, value: unknown): unknown {

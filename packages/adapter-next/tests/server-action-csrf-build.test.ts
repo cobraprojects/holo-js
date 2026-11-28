@@ -1,10 +1,11 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { chromium } from 'playwright'
 import { expect, it } from 'vitest'
 import { nextBin, nextEnv } from './support/next-first-visit-app'
+import { startNext } from './support/start-next'
 
 const repository = resolve(import.meta.dirname, '../../..')
 const run = promisify(execFile)
@@ -64,31 +65,6 @@ export default function Retire() {
   }
   return <><button onClick={submit}>Retire</button><output>{result}</output></>
 }`,
-  }
-}
-
-async function startNext(root: string): Promise<{ readonly baseUrl: string, stop(): Promise<void> }> {
-  const server = spawn(process.execPath, [nextBin, 'start', '--hostname', '127.0.0.1', '--port', '0'], { cwd: root, env: nextEnv, stdio: ['ignore', 'pipe', 'pipe'] })
-  const baseUrl = await new Promise<string>((ready, reject) => {
-    let output = ''
-    const inspect = (chunk: Buffer) => {
-      output += chunk.toString()
-      const url = /Local:\s+(http:\/\/127\.0\.0\.1:\d+)\r?\n/.exec(output)?.[1]
-      if (url) ready(url)
-    }
-    server.stdout.on('data', inspect)
-    server.stderr.on('data', inspect)
-    server.once('error', reject)
-    server.once('exit', () => reject(new Error(`Next exited before readiness: ${output}`)))
-  })
-  return {
-    baseUrl,
-    async stop() {
-      if (server.exitCode !== null || server.signalCode !== null) return
-      const closed = new Promise<void>(done => server.once('exit', () => done()))
-      server.kill('SIGTERM')
-      await closed
-    },
   }
 }
 

@@ -84,6 +84,38 @@ async function openAuthorsFixture(driver: Driver) {
 }
 
 describe.each(integrationDrivers(['sqlite', 'postgres', 'mysql']))('ordering by selected aliases on %s', (driver) => {
+  it('reads generated models by 33,000 primary keys', async () => {
+    const { db, table } = await openDatabase(driver)
+    const Record = defineModel(defineGeneratedTable(table.tableName, table.columns), { timestamps: false })
+    await db.table(table).insert({ id: 1, name: 'one' })
+
+    const query = Record.query().whereKey(Array.from({ length: 33_000 }, (_, index) => index + 1))
+    expect(query.toSQL().bindings).toHaveLength(1)
+    expect((await query.get()).map(row => row.id)).toEqual([1])
+  })
+
+  it('applies 6,002 allowed keys in each of six correlated aggregates', async () => {
+    const { Author } = await openAuthorsFixture(driver)
+    const keys = Array.from({ length: 6_002 }, (_, index) => index + 2)
+    const query = Author.withCount({ posts: q => q.whereKey(keys) })
+      .withExists({ posts: q => q.whereKey(keys) })
+      .withSum({ posts: q => q.whereKey(keys) }, 'score')
+      .withAvg({ posts: q => q.whereKey(keys) }, 'score')
+      .withMin({ posts: q => q.whereKey(keys) }, 'score')
+      .withMax({ posts: q => q.whereKey(keys) }, 'score')
+      .orderByDesc('posts_count').orderBy('posts_exists').orderBy('posts_sum_score')
+      .orderBy('posts_avg_score').orderBy('posts_min_score').orderBy('posts_max_score').orderBy('id')
+
+    expect(query.toSQL().bindings).toHaveLength(6)
+    const rows = await query.get()
+    expect(rows.map(row => row.id)).toEqual([2, 1, 3])
+    expect(rows[0]?.toAttributes()).toMatchObject({
+      posts_count: 3, posts_exists: true, posts_sum_score: 33,
+      posts_avg_score: 11, posts_min_score: 1, posts_max_score: 30,
+    })
+    expect(rows[1]?.toAttributes()).toMatchObject({ posts_count: 0, posts_exists: false })
+  })
+
   it('orders table rows by an aggregate alias', async () => {
     const { posts } = await openAuthorsFixture(driver)
 

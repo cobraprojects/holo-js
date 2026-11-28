@@ -1,3 +1,5 @@
+import { isPostgresConnection } from '../schema/connectionDialect'
+import { mysqlKeyTypes, postgresKeyTypes } from '../schema/columnListing'
 import { getRootDatabaseContext } from '../core/contextOwnership'
 import { currentRootTransaction } from '../core/openTransactions'
 import { currentSchemaGeneration } from '../core/schemaGeneration'
@@ -134,33 +136,39 @@ export async function resolveGeneratedTableIdentity(connection: DatabaseContext,
   }
 }
 
-function collectPredicateTables(predicate: QueryPredicateNode, tables: Set<string>, seen: Set<SelectQueryPlan>): void {
+function collectPredicateTables(predicate: QueryPredicateNode, tables: Set<string>, seen: Set<SelectQueryPlan>, keyTypesOnly: boolean): void {
+  if (keyTypesOnly && predicate.kind === 'relation-keys' && predicate.keyTypeTable) tables.add(predicate.keyTypeTable)
   if (predicate.kind === 'group') {
-    for (const child of predicate.predicates) collectPredicateTables(child, tables, seen)
+    for (const child of predicate.predicates) collectPredicateTables(child, tables, seen, keyTypesOnly)
     return
   }
-  if (predicate.kind === 'exists' || predicate.kind === 'subquery') collectPlanTables(predicate.subquery, tables, seen)
+  if (predicate.kind === 'exists' || predicate.kind === 'subquery') collectPlanTables(predicate.subquery, tables, seen, keyTypesOnly)
 }
 
-function collectPlanTables(plan: SelectQueryPlan, tables: Set<string>, seen: Set<SelectQueryPlan>): void {
+function collectPlanTables(plan: SelectQueryPlan, tables: Set<string>, seen: Set<SelectQueryPlan>, keyTypesOnly: boolean): void {
   if (seen.has(plan)) return
   seen.add(plan)
-  tables.add(plan.source.tableName)
+  if (!keyTypesOnly) tables.add(plan.source.tableName)
   for (const join of plan.joins) {
-    if (join.table) tables.add(join.table)
-    if (join.subquery) collectPlanTables(join.subquery, tables, seen)
+    if (!keyTypesOnly && join.table) tables.add(join.table)
+    if (join.subquery) collectPlanTables(join.subquery, tables, seen, keyTypesOnly)
   }
-  for (const union of plan.unions) collectPlanTables(union.query, tables, seen)
+  for (const union of plan.unions) collectPlanTables(union.query, tables, seen, keyTypesOnly)
   for (const selection of plan.selections) {
-    if (selection.kind === 'subquery') collectPlanTables(selection.query, tables, seen)
+    if (selection.kind === 'subquery') collectPlanTables(selection.query, tables, seen, keyTypesOnly)
   }
-  for (const predicate of plan.predicates) collectPredicateTables(predicate, tables, seen)
+  for (const predicate of plan.predicates) collectPredicateTables(predicate, tables, seen, keyTypesOnly)
 }
 
-function planTables(plan: SelectQueryPlan): Set<string> {
+function planTables(plan: SelectQueryPlan, keyTypesOnly = false): Set<string> {
   const tables = new Set<string>()
-  collectPlanTables(plan, tables, new Set())
+  collectPlanTables(plan, tables, new Set(), keyTypesOnly)
   return tables
+}
+
+export async function loadPlanKeyTypes(connection: DatabaseContext, plan: SelectQueryPlan): Promise<void> {
+  const load = isPostgresConnection(connection) ? postgresKeyTypes.load : mysqlKeyTypes.load
+  await Promise.all(Array.from(planTables(plan, true), table => load(connection, table)))
 }
 
 export async function resolvePlanTableIdentities(connection: DatabaseContext, plan: SelectQueryPlan): Promise<void> {

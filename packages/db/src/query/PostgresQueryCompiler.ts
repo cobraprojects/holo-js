@@ -1,3 +1,6 @@
+import { quoteIdentifierSegment } from '../schema/identifiers'
+import type { PostgresKeyType } from '../schema/columnListing'
+import type { QueryRelationKeysPredicate } from './ast'
 import { SQLQueryCompiler } from './SQLQueryCompiler'
 import { getApplicationTimezone } from '../applicationTimezone'
 import type { DateBucketStorage } from './dateBuckets'
@@ -27,6 +30,28 @@ const POSTGRES_DATE_BUCKET_FORMATS: Readonly<Record<QueryDateBucketSelection['un
 }
 
 export class PostgresQueryCompiler extends SQLQueryCompiler {
+  constructor(
+    quoteIdentifier: (identifier: string) => string,
+    createPlaceholder: (index: number) => string,
+    connectionName = 'default',
+    private readonly lookupKeyType?: (table: string, column: string) => PostgresKeyType | undefined,
+  ) {
+    super(quoteIdentifier, createPlaceholder, connectionName)
+  }
+
+  protected override compileRelationKeys(predicate: QueryRelationKeysPredicate, bindings: unknown[]): string {
+    if (predicate.keyTypeTable) {
+      const type = this.lookupKeyType?.(predicate.keyTypeTable, predicate.column.split('.').at(-1)!)
+      if (!type) return this.compilePredicate({ kind: 'comparison', column: predicate.column, operator: 'in', value: predicate.values }, bindings)
+      if (!type.useArrayBinding) {
+        bindings.push(JSON.stringify(predicate.values))
+        const cast = `${quoteIdentifierSegment(type.schema, '"')}.${quoteIdentifierSegment(type.name, '"')}`
+        return `${this.compileColumnReference(predicate.column)} IN (SELECT value::${cast} FROM json_array_elements_text(${this.createPlaceholder(bindings.length)}))`
+      }
+    }
+    return super.compileRelationKeys(predicate, bindings)
+  }
+
   protected override compileDateBucket(bucket: QueryDateBucketSelection, storage: DateBucketStorage): string {
     const column = this.compileColumnReference(bucket.column)
     const applicationTimeZone = getApplicationTimezone()
@@ -64,6 +89,11 @@ export class PostgresQueryCompiler extends SQLQueryCompiler {
 
   protected override compileUnknownKindFallback(left: string, right: string, operator: string): string {
     return `CAST(${left} AS TEXT) ${operator} CAST(${right} AS TEXT)`
+  }
+
+  protected override createSqlStringLiteral(value: string): string {
+    if (!value.includes('\\')) return super.createSqlStringLiteral(value)
+    return `E${super.createSqlStringLiteral(value.replaceAll('\\', '\\\\'))}`
   }
 
   protected override createBooleanLiteral(value: boolean): string {

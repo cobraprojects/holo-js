@@ -282,14 +282,21 @@ export interface QueryIntegerInPredicate {
 
 export interface QueryRelationKeysPredicate {
   readonly kind: 'relation-keys'
+  readonly keyTypeTable?: string
+  readonly calendarDate?: boolean
   readonly boolean?: 'and' | 'or'
   readonly column: string
   readonly values: readonly unknown[]
   readonly valueType?: 'integer' | 'decimal' | 'real' | 'boolean' | 'blob' | 'uuid' | 'date' | 'timestamp'
 }
 
-export function serializeRelationKeys(values: readonly unknown[]): string {
-  return JSON.stringify(values.map(value => value instanceof Uint8Array ? Buffer.from(value).toString('hex') : value), (_key, value: unknown) => typeof value === 'bigint' ? value.toString() : value)
+export function serializeRelationKeys(values: readonly unknown[], formatDate: (value: Date) => string): string {
+  return JSON.stringify(values.map(value => {
+    if (value instanceof Uint8Array) return Buffer.from(value).toString('hex')
+    if (value instanceof Date) return formatDate(value)
+    if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) return BigInt(value).toString()
+    return typeof value === 'bigint' ? value.toString() : value
+  }))
 }
 
 export function isInlineIntegerValue(value: unknown): value is number | bigint {
