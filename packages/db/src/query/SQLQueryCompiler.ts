@@ -1,3 +1,5 @@
+import { formatWithOffset } from '../applicationTime'
+import { getApplicationTimezone } from '../applicationTimezone'
 import { rawSqlPlaceholders } from './rawSql'
 import { NumericAdjustment } from './NumericAdjustment'
 import { CompilerError, SecurityError } from '../core/errors'
@@ -790,18 +792,27 @@ export class SQLQueryCompiler {
   }
 
   protected compileRelationKeys(predicate: QueryRelationKeysPredicate, bindings: unknown[]): string {
-    const column = this.compileColumnReference(predicate.column)
-    const serialized = serializeRelationKeys(predicate.values)
-    bindings.push(serialized)
-    const parameter = this.createPlaceholder(bindings.length)
+    const column = this.compileComparisonSubject({ column: predicate.column, valueType: predicate.calendarDate ? 'date' : undefined })
+    const timeZone = getApplicationTimezone()
     if (this.dialect === 'sqlite') {
-      const key = predicate.valueType === 'blob' ? 'unhex(value)' : 'value'
-      return `${column} IN (SELECT ${key} FROM json_each(${parameter}))`
+      bindings.push(serializeRelationKeys(predicate.values, value => formatWithOffset(value, timeZone)))
+      const key = predicate.valueType === 'blob' ? 'unhex(value)' : '+value'
+      return `${column} IN (SELECT ${key} FROM json_each(${this.createPlaceholder(bindings.length)}))`
     }
-    const casts = { integer: 'BIGINT', decimal: 'NUMERIC', real: 'DOUBLE PRECISION', boolean: 'BOOLEAN', uuid: 'UUID', date: 'DATE', timestamp: 'TIMESTAMP' }
-    const key = predicate.valueType === 'blob' ? `decode(value, 'hex')`
-      : predicate.valueType ? `CAST(value AS ${casts[predicate.valueType]})` : 'value'
-    return `${column} IN (SELECT ${key} FROM jsonb_array_elements_text(CAST(${parameter} AS jsonb)) AS holo_keys(value))`
+    const elements: string[] = []
+    let hasNull = false
+    for (const value of predicate.values) {
+      if (value === null) {
+        hasNull = true
+        continue
+      }
+      const text = value instanceof Date ? formatWithOffset(value, timeZone)
+        : value instanceof Uint8Array ? `\\x${Buffer.from(value).toString('hex')}` : String(value)
+      elements.push(`"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`)
+    }
+    bindings.push(`{${elements.join(',')}}`)
+    const comparison = `${column} = ANY(${this.createPlaceholder(bindings.length)})`
+    return hasNull ? `(${comparison} OR NULL)` : comparison
   }
 
   protected compileColumnComparison(predicate: QueryColumnPredicate): string {
@@ -883,7 +894,7 @@ export class SQLQueryCompiler {
     return `${left} ${operator} ${right}`
   }
 
-  protected compileComparisonSubject(predicate: QueryPredicate): string {
+  protected compileComparisonSubject(predicate: Pick<QueryPredicate, 'column' | 'valueType'>): string {
     return this.compileColumnReference(predicate.column)
   }
 

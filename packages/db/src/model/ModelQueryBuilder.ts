@@ -416,11 +416,7 @@ class ModelQueryBuilderBase<
   }
 
   whereKey(value: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    if (this.isAwaitingTableIdentity()) {
-      return this.clone(this.tableQuery[whereResolvedColumn](() => this.qualifiedKeyName(), Array.isArray(value) ? 'in' : '=', value))
-    }
-    const key = this.qualifiedKeyName()
-    return Array.isArray(value) ? this.whereIn(key, value) : this.where(key, value)
+    return this.clone(this.tableQuery[whereResolvedColumn](() => this.qualifiedKeyName(), Array.isArray(value) ? 'in' : '=', value))
   }
 
   whereKeyNot(value: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {

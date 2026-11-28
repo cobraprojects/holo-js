@@ -506,7 +506,7 @@ describe.each(drivers)('joined model queries keep the model columns on %s', (dri
     const iso = stamp.toISOString()
     expect((await Stamp.query().find(iso))?.get('label')).toBe('noon')
     expect((await Stamp.query().whereKey(iso).get()).map(entity => entity.get('label'))).toEqual(['noon'])
-    expect((await Stamp.query().whereKey([iso]).get()).map(entity => entity.get('label'))).toEqual(['noon'])
+    expect((await Stamp.query().whereKey(Array.from({ length: 257 }, () => iso)).get()).map(entity => entity.get('label'))).toEqual(['noon'])
     expect((await Stamp.query().whereKeyNot(iso).get()).map(entity => entity.get('label'))).toEqual([])
     expect((await Stamp.query().where(`${stamps}.stamp`, iso).get()).map(entity => entity.get('label'))).toEqual(['noon'])
   })

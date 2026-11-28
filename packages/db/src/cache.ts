@@ -554,7 +554,8 @@ function stringifyQueryCacheKey(value: unknown): string | undefined {
 }
 
 function encodeDependencyValue(value: unknown): string {
-  return encodeURIComponent(stringifyIntegers(value, true)!)
+  const normalized = ArrayBuffer.isView(value) && !Buffer.isBuffer(value) ? Buffer.from(value.buffer, value.byteOffset, value.byteLength) : value
+  return encodeURIComponent(stringifyIntegers(normalized, true)!)
 }
 
 function createPredicateMetadata(
@@ -599,17 +600,23 @@ function createPredicateDependencyEntry(
   }
 }
 
-function readExactPredicateValues(predicate: QueryPredicateNode): readonly unknown[] {
-  if (predicate.kind !== 'comparison') {
-    return Object.freeze([])
+function readPredicateComparison(predicate: QueryPredicateNode): DatabaseQueryPredicateObservation | undefined {
+  if (predicate.kind === 'relation-keys' && (predicate.valueType === undefined || predicate.valueType === 'integer')) {
+    return { column: getColumnName(predicate.column), operator: 'in', value: predicate.values }
   }
+  if (predicate.kind === 'comparison') {
+    return { column: getColumnName(predicate.column), operator: predicate.operator, value: predicate.value }
+  }
+  return undefined
+}
 
+function readExactPredicateValues(predicate: DatabaseQueryPredicateObservation): readonly unknown[] {
   if (predicate.operator === '=') {
     return Object.freeze([predicate.value])
   }
 
   if (predicate.operator === 'in' && Array.isArray(predicate.value)) {
-    return Object.freeze([...predicate.value])
+    return predicate.value
   }
 
   return Object.freeze([])
@@ -867,6 +874,7 @@ function supportsAutomaticPredicateInvalidation(predicate: QueryPredicateNode): 
   switch (predicate.kind) {
     case 'comparison':
     case 'integer-in':
+    case 'relation-keys':
     case 'column':
     case 'null':
     case 'like':
@@ -912,18 +920,6 @@ export function resolveInsertIdKey(source: Pick<QuerySource, 'tableName' | 'tabl
 function hasAutoIncrementKey(source: Pick<QuerySource, 'tableName' | 'table'>, connectionName: string, primaryKey: string): boolean {
   const table = source.table ?? getConnectionGeneratedTableDefinition(source.tableName, connectionName)
   return Object.values(table?.columns ?? {}).some(column => column.name === primaryKey && column.idStrategy === 'autoIncrement')
-}
-
-function createExactPrimaryKeyRowDependency(plan: SelectQueryPlan, connectionName: string, textMatching: QueryTextMatching): string | undefined {
-  const primaryKey = resolveRowDependencyKey(plan.source, connectionName)
-  if (primaryKey === undefined) {
-    return undefined
-  }
-
-  const value = findExactPrimaryKeyValue(plan.predicates, primaryKey)
-  return queryTextMayMatchOtherValues(primaryKey, value, textMatching)
-    ? undefined
-    : createTableRowCacheDependency(connectionName, plan.source.tableName, primaryKey, value)
 }
 
 function assignsPrimaryKey(column: string, primaryKey: string | undefined): boolean {
@@ -1014,10 +1010,10 @@ function collectLooseColumns(
   columns = new Set<string>(),
 ): ReadonlySet<string> {
   for (const predicate of predicates) {
-    if (predicate.kind === 'comparison') {
-      const column = getColumnName(predicate.column)
-      if (readExactPredicateValues(predicate).some(value => isLoose(column, value))) {
-        columns.add(column)
+    const comparison = readPredicateComparison(predicate)
+    if (comparison) {
+      if (readExactPredicateValues(comparison).some(value => isLoose(comparison.column, value))) {
+        columns.add(comparison.column)
       }
       continue
     }
@@ -1091,24 +1087,28 @@ function createMutationRowDependencies(
   }
 
   const createRowDependency = (value: unknown) => createRowDependencies(connectionName, plan.source.tableName, primaryKey, value, caseInsensitiveColumns)
-  const current = createRowDependency(findExactPrimaryKeyValue(plan.predicates, primaryKey))
-  const assignedKeys = Object.entries(values).filter(([column]) => assignsPrimaryKey(column, primaryKey))
-  if (assignedKeys.length === 0) {
-    return current ?? [wildcard]
+  const current = new Set<string>()
+  const table = plan.source.table ?? getConnectionGeneratedTableDefinition(plan.source.tableName, connectionName)
+  const column = table?.columns[primaryKey]
+  const allowList = (keys: readonly unknown[]) => column !== undefined && readsAsInteger(column) && keys.every(Number.isSafeInteger)
+  for (const value of findExactPrimaryKeyValues(plan.predicates, primaryKey, allowList)) {
+    const rowDependencies = createRowDependency(value)
+    if (!rowDependencies) return [wildcard]
+    for (const dependency of rowDependencies) current.add(dependency)
   }
-
-  if (current === undefined || assignedKeys.some(([, value]) => typeof value === 'object' && value !== null)) {
+  if (current.size === 0) return [wildcard]
+  const assignedKeys = Object.entries(values).filter(([column]) => assignsPrimaryKey(column, primaryKey))
+  if (assignedKeys.some(([, value]) => typeof value === 'object' && value !== null)) {
     return [wildcard]
   }
 
-  const dependencies = new Set(current)
   for (const [, value] of assignedKeys) {
     for (const dependency of createRowDependency(value) ?? [wildcard]) {
-      dependencies.add(dependency)
+      current.add(dependency)
     }
   }
 
-  return [...dependencies]
+  return [...current]
 }
 
 function hasDisjunctivePredicate(predicates: readonly QueryPredicateNode[]): boolean {
@@ -1125,24 +1125,25 @@ function hasDisjunctivePredicate(predicates: readonly QueryPredicateNode[]): boo
   })
 }
 
-function findExactPrimaryKeyValue(
+function findExactPrimaryKeyValues(
   predicates: readonly QueryPredicateNode[],
-  primaryKeyColumn: string,
-): unknown | undefined {
+  primaryKey: string,
+  allowList: (keys: readonly unknown[]) => boolean = () => true,
+): readonly unknown[] {
   for (const predicate of predicates) {
-    if (predicate.kind === 'comparison' && predicate.operator === '=' && getColumnName(predicate.column) === primaryKeyColumn) {
-      return predicate.value
+    const comparison = readPredicateComparison(predicate)
+    if (comparison?.column === primaryKey) {
+      const values = readExactPredicateValues(comparison)
+      if (values.length && (comparison.operator === '=' || allowList(values))) return values
     }
 
     if (predicate.kind === 'group' && !predicate.negated && predicate.boolean !== 'or') {
-      const value = findExactPrimaryKeyValue(predicate.predicates, primaryKeyColumn)
-      if (typeof value !== 'undefined') {
-        return value
-      }
+      const values = findExactPrimaryKeyValues(predicate.predicates, primaryKey, allowList)
+      if (values.length) return values
     }
   }
 
-  return undefined
+  return []
 }
 
 function collectExactPredicateDependencies(
@@ -1155,24 +1156,25 @@ function collectExactPredicateDependencies(
 ): readonly string[] {
   const dependencies = new Set<string>()
   for (const predicate of predicates) {
-    const values = readExactPredicateValues(predicate)
-    if (values.length > 0 && predicate.kind === 'comparison') {
-      if (excludedColumns.has(getColumnName(predicate.column))) {
+    const comparison = readPredicateComparison(predicate)
+    if (comparison) {
+      const { column } = comparison
+      if (excludedColumns.has(column)) {
         continue
       }
 
-      for (const value of values.flatMap(value => expandValue(getColumnName(predicate.column), value))) {
+      for (const value of readExactPredicateValues(comparison).flatMap(value => expandValue(column, value))) {
         const dependency = exact
           ? createTableExactPredicateCacheDependency(
               connectionName,
               tableName,
-              getColumnName(predicate.column),
+              column,
               value,
             )
           : createTablePredicateCacheDependency(
               connectionName,
               tableName,
-              getColumnName(predicate.column),
+              column,
               value,
             )
         if (dependency) {
@@ -1202,17 +1204,18 @@ function appendExactPredicateDependencyEntries(
   expandValue: LiteralExpansion = IDENTITY_EXPANSION,
 ): void {
   for (const predicate of predicates) {
-    const values = readExactPredicateValues(predicate)
-    if (values.length > 0 && predicate.kind === 'comparison') {
-      if (excludedColumns.has(getColumnName(predicate.column))) {
+    const comparison = readPredicateComparison(predicate)
+    if (comparison) {
+      const { column } = comparison
+      if (excludedColumns.has(column)) {
         continue
       }
 
-      for (const value of values.flatMap(value => expandValue(getColumnName(predicate.column), value))) {
+      for (const value of readExactPredicateValues(comparison).flatMap(value => expandValue(column, value))) {
         const entry = createPredicateDependencyEntry(
           connectionName,
           tableName,
-          getColumnName(predicate.column),
+          column,
           value,
           exact,
         )
@@ -1316,12 +1319,9 @@ function collectQueryPredicateObservations(predicates: readonly QueryPredicateNo
 
   const observations: DatabaseQueryPredicateObservation[] = []
   for (const predicate of predicates) {
-    if (predicate.kind === 'comparison') {
-      observations.push(Object.freeze({
-        column: getColumnName(predicate.column),
-        operator: predicate.operator,
-        value: predicate.value,
-      }))
+    const comparison = readPredicateComparison(predicate)
+    if (comparison) {
+      observations.push(Object.freeze(comparison))
       continue
     }
 
@@ -1476,13 +1476,17 @@ function hasDatabaseCoercedPredicate(plan: SelectQueryPlan, connectionName: stri
     if (predicate.kind === 'group') return predicate.predicates.some(coerced)
     if (!('column' in predicate)) return false
     const column = table?.columns[getColumnName(predicate.column)]
-    if (column?.kind === 'real') return true
-    if (predicate.kind !== 'comparison') return false
+    if (column?.kind === 'real' || column?.kind === 'uuid' || column?.idStrategy === 'uuid') return true
+    const comparison = readPredicateComparison(predicate)
+    if (!comparison) return false
+    if (comparison.operator === 'in') {
+      return !column || !readsAsInteger(column) || !Array.isArray(comparison.value) || !comparison.value.every(Number.isSafeInteger)
+    }
     const unsafeNumber = (value: unknown): boolean => Array.isArray(value)
       ? value.some(unsafeNumber)
       : typeof value === 'number' && (!Number.isSafeInteger(value)
         || (column !== undefined && !readsAsInteger(column) && column.kind !== 'boolean'))
-    return unsafeNumber(predicate.value)
+    return unsafeNumber(comparison.value)
   }
   return plan.predicates.some(coerced)
 }
@@ -1550,16 +1554,20 @@ export function inferAutomaticQueryCacheDependencies(
   }
 
   if (!hasDisjunctivePredicate(plan.predicates)) {
-    const primaryKeyDependency = createExactPrimaryKeyRowDependency(plan, connectionName, textMatching)
-    if (primaryKeyDependency) {
-      return Object.freeze([
-        primaryKeyDependency,
-        createTableRowWildcardCacheDependency(connectionName, plan.source.tableName),
-      ])
+    const primaryKey = resolveRowDependencyKey(plan.source, connectionName)
+    if (primaryKey !== undefined) {
+      const values = findExactPrimaryKeyValues(plan.predicates, primaryKey)
+      if (values.length && values.every(value => value !== undefined && !queryTextMayMatchOtherValues(primaryKey, value, textMatching))) {
+        const dependencies = new Set(values.map(value => createTableRowCacheDependency(connectionName, plan.source.tableName, primaryKey, value)!))
+        for (const value of values) {
+          const dependency = createTablePredicateCacheDependency(connectionName, plan.source.tableName, primaryKey, value)
+          if (dependency) dependencies.add(dependency)
+        }
+        dependencies.add(createTableRowWildcardCacheDependency(connectionName, plan.source.tableName))
+        return Object.freeze([...dependencies])
+      }
     }
-  }
 
-  if (!hasDisjunctivePredicate(plan.predicates)) {
     const numberLikeColumns = collectNumberLikeColumns(plan.predicates, textMatching)
     const predicateDependencies = [
       ...collectExactPredicateDependencies(
@@ -1616,8 +1624,10 @@ export function inferAutomaticQueryCacheInvalidationPlan(
   dependencies.push(mutationDependency)
   directDependencies.push(mutationDependency)
   const rowDependencies = createMutationRowDependencies(plan, connectionName, values, caseInsensitiveColumns)
-  dependencies.push(...rowDependencies)
-  directDependencies.push(...rowDependencies)
+  for (const dependency of rowDependencies) {
+    dependencies.push(dependency)
+    directDependencies.push(dependency)
+  }
   const looseColumns = collectMutationLooseColumns(plan.predicates, [values], caseInsensitiveColumns)
   const literalExpansion = createLiteralExpansion(caseInsensitiveColumns)
 
@@ -1666,12 +1676,14 @@ export function inferAutomaticQueryCacheInvalidationPlan(
     })
   }
 
-  dependencies.push(...collectExactPredicateDependencies(plan.predicates, connectionName, plan.source.tableName))
-  dependencies.push(...collectExactPredicateDependencies(plan.predicates, connectionName, plan.source.tableName, true, looseColumns, literalExpansion))
-  dependencies.push(...collectRecordPredicateDependencies(connectionName, plan.source.tableName, values))
-  dependencies.push(...collectRecordPredicateDependencies(connectionName, plan.source.tableName, values, true, looseColumns, literalExpansion))
   return Object.freeze({
-    dependencies: Object.freeze(dependencies),
+    dependencies: Object.freeze([
+      ...dependencies,
+      ...collectExactPredicateDependencies(plan.predicates, connectionName, plan.source.tableName),
+      ...collectExactPredicateDependencies(plan.predicates, connectionName, plan.source.tableName, true, looseColumns, literalExpansion),
+      ...collectRecordPredicateDependencies(connectionName, plan.source.tableName, values),
+      ...collectRecordPredicateDependencies(connectionName, plan.source.tableName, values, true, looseColumns, literalExpansion),
+    ]),
   })
 }
 

@@ -1,3 +1,4 @@
+import { mysqlKeyTypes, postgresKeyTypes } from '../schema/columnListing'
 import type { DatabaseContext } from '../core/DatabaseContext'
 import { CompilerError } from '../core/errors'
 import { MySQLQueryCompiler } from './MySQLQueryCompiler'
@@ -7,21 +8,17 @@ import { SQLiteQueryCompiler } from './SQLiteQueryCompiler.impl'
 
 export function createQueryCompiler(connection: DatabaseContext): SQLQueryCompiler {
   const dialect = connection.getDialect()
-  const createCompiler = <TCompiler extends SQLQueryCompiler>(
-    Compiler: new (
-      quoteIdentifier: (value: string) => string,
-      createPlaceholder: (index: number) => string,
-      connectionName: string,
-    ) => TCompiler,
-  ): TCompiler => new Compiler(
-    identifier => dialect.quoteIdentifier(identifier),
-    index => dialect.createPlaceholder(index),
+  const args = [
+    (identifier: string) => dialect.quoteIdentifier(identifier),
+    (index: number) => dialect.createPlaceholder(index),
     connection.getConnectionName(),
-  )
+  ] as const
 
-  if (dialect.name.startsWith('sqlite')) return createCompiler(SQLiteQueryCompiler)
-  if (dialect.name.startsWith('postgres')) return createCompiler(PostgresQueryCompiler)
-  if (dialect.name.startsWith('mysql')) return createCompiler(MySQLQueryCompiler)
+  if (dialect.name.startsWith('sqlite')) return new SQLiteQueryCompiler(...args)
+  if (dialect.name.startsWith('postgres')) return new PostgresQueryCompiler(...args,
+    (table, column) => postgresKeyTypes.getLoaded(connection, table)?.get(column))
+  if (dialect.name.startsWith('mysql')) return new MySQLQueryCompiler(...args,
+    (table, column) => mysqlKeyTypes.getLoaded(connection, table)?.get(column))
 
   throw new CompilerError(`The active query compiler does not support dialect "${dialect.name}".`)
 }

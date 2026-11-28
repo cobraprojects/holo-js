@@ -28,6 +28,38 @@ describe.each(drivers)('id() keys beyond the safe integer range on %s', (driver)
     resetDB()
   })
 
+  it('matches only the requested large integer key in a compact list', async () => {
+    const { schema, name, counted } = await openUnsafeKeyTable(driver)
+    try {
+      await DB.table(name).insert({ id: '9007199254740992', name: 'neighbor' })
+      const Counted = defineModel(counted, { timestamps: false })
+      const keys = [UNSAFE_KEY, ...Array.from({ length: 256 }, (_, index) => index + 1)]
+
+      const query = Counted.query().whereKey(keys)
+      expect(await query.count()).toBe(1)
+      expect(await query.where('name', 'seed').exists()).toBe(true)
+    } finally {
+      await schema.dropTable(name)
+    }
+  })
+
+  it.skipIf(driver === 'postgres')('matches the exact binary value of a numeric key in a large list', async () => {
+    const { schema, name, counted } = await openUnsafeKeyTable(driver)
+    try {
+      await DB.table(name).insert([
+        { id: '1000000000000000128', name: 'exact' },
+        { id: '1000000000000000100', name: 'rounded' },
+      ])
+      const Counted = defineModel(counted, { timestamps: false })
+      const key = Number('1000000000000000128')
+      const keys = [key, ...Array.from({ length: 33_000 }, (_, index) => index)]
+      expect(await Counted.query().whereKey(keys).where('name', 'exact').exists()).toBe(true)
+      expect(await Counted.query().whereKey(keys).count()).toBe(1)
+    } finally {
+      await schema.dropTable(name)
+    }
+  })
+
   it('throws HydrationError when a model reads or creates one, and rolls the create back', async () => {
     const { schema, name, counted } = await openUnsafeKeyTable(driver)
     try {

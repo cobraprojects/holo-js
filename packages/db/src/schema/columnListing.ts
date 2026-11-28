@@ -1,10 +1,12 @@
+import { inferColumnKind } from './introspection/definitions'
+import { quoteTablePath } from './identifiers'
 import { assertQueryTablePath } from '../query/validator'
 import { createSchemaReader } from './introspection'
 import { getRootDatabaseContext } from '../core/contextOwnership'
 import { currentRootTransaction } from '../core/openTransactions'
 import { currentSchemaGeneration } from '../core/schemaGeneration'
 import type { DatabaseContext } from '../core/DatabaseContext'
-import type { TableDefinition } from './types'
+import type { LogicalColumnKind, TableDefinition } from './types'
 
 type SchemaCacheEntry<TValue> = {
   readonly generation: number
@@ -115,3 +117,35 @@ export function loadTableDefinition(connection: DatabaseContext, tableName: stri
 export function getLoadedTableDefinition(connection: DatabaseContext, tableName: string): TableDefinition | undefined {
   return tableDefinitions.getLoaded(connection, tableName)
 }
+
+export type PostgresKeyType = {
+  readonly schema: string
+  readonly name: string
+  readonly useArrayBinding: boolean
+}
+
+export const postgresKeyTypes = createSchemaCache<ReadonlyMap<string, PostgresKeyType>>(async (connection, tableName) => {
+  const { rows } = await connection.introspectCompiled<PostgresKeyType & { column: string }>({
+    sql: `SELECT a.attname AS "column", n.nspname AS schema, t.typname AS name, (t.typarray <> 0 AND t.typdelim = ',') AS "useArrayBinding"
+      FROM pg_catalog.pg_attribute a
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+      JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+      WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped`,
+    bindings: [quoteTablePath(connection.getDialect(), tableName)],
+    source: `schema:introspect:keyTypes:${tableName}`,
+  })
+  return new Map(rows.map(row => [row.column, row]))
+}, types => types.size > 0)
+
+export const mysqlKeyTypes = createSchemaCache<ReadonlyMap<string, LogicalColumnKind>>(async (connection, tableName) => {
+  const { rows } = await connection.introspectCompiled<{ Field: string, Type: string }>({
+    sql: `SHOW COLUMNS FROM ${quoteTablePath(connection.getDialect(), tableName)}`,
+    source: `schema:introspect:keyTypes:${tableName}`,
+  })
+  const types = new Map<string, LogicalColumnKind>()
+  for (const row of rows) {
+    const kind = inferColumnKind('mysql', row.Type)
+    if (kind) types.set(row.Field, kind)
+  }
+  return types
+}, types => types.size > 0)

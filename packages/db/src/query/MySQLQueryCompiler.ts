@@ -1,3 +1,5 @@
+import type { LogicalColumnKind } from '../schema/types'
+import { compactRelationKeys } from './compactRelationKeys'
 import { compileMySQLStringLiteral } from '../core/mysqlStringLiteral'
 import { SQLQueryCompiler } from './SQLQueryCompiler'
 import { serializeRelationKeys, type QueryRelationKeysPredicate } from './ast'
@@ -20,7 +22,34 @@ const MYSQL_DATE_BUCKET_FORMATS: Readonly<Record<QueryDateBucketSelection['unit'
   hour: '%Y-%m-%d %H:00',
 }
 
+function mysqlKeyDecimalScale(values: readonly unknown[]): number | undefined {
+  let scale = 0
+  let digits = 0
+  for (const value of values) {
+    if (value === null) continue
+    const match = /^[-+]?(?=\d|\.\d)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(String(value).trim())
+    if (!match) return undefined
+    const fraction = match[2] ?? ''
+    const coefficient = (match[1]! + fraction).replace(/^0+/, '')
+    if (!coefficient) continue
+    const exponent = Number(match[3] ?? 0)
+    const point = coefficient.length + exponent - fraction.length
+    digits = Math.max(digits, point)
+    scale = Math.max(scale, coefficient.replace(/0+$/, '').length - point)
+  }
+  return scale <= 30 && digits + scale <= MYSQL_DECIMAL_DIGITS ? scale : undefined
+}
+
 export class MySQLQueryCompiler extends SQLQueryCompiler {
+  constructor(
+    quoteIdentifier: (identifier: string) => string,
+    createPlaceholder: (index: number) => string,
+    connectionName = 'default',
+    private readonly lookupColumn?: (table: string, column: string) => LogicalColumnKind | undefined,
+  ) {
+    super(quoteIdentifier, createPlaceholder, connectionName)
+  }
+
   protected override compileDateBucket(bucket: QueryDateBucketSelection, storage: DateBucketStorage): string {
     const column = this.compileColumnReference(bucket.column)
     const applicationTimeZone = getApplicationTimezone()
@@ -48,14 +77,23 @@ export class MySQLQueryCompiler extends SQLQueryCompiler {
   }
 
   protected override compileRelationKeys(predicate: QueryRelationKeysPredicate, bindings: unknown[]): string {
+    if (predicate.keyTypeTable) {
+      const kind = this.lookupColumn?.(predicate.keyTypeTable, predicate.column.split('.').at(-1)!)
+      const typed = kind && compactRelationKeys(predicate.column, { kind }, predicate.values, !!predicate.calendarDate, 'mysql')
+      if (!typed) return this.compilePredicate({ kind: 'comparison', column: predicate.column, operator: 'in', value: predicate.values }, bindings)
+      predicate = typed
+    }
     const column = this.compileColumnReference(predicate.column)
-    const serialized = serializeRelationKeys(predicate.values)
-    bindings.push(serialized)
-    const parameter = this.createPlaceholder(bindings.length)
-    bindings.push(serialized)
-    const value = `JSON_UNQUOTE(JSON_EXTRACT(${parameter}, CONCAT('$[', holo_keys.ordinal - 1, ']')))`
-    const key = predicate.valueType === 'blob' ? `UNHEX(${value})` : value
-    return `${column} IN (SELECT ${key} FROM JSON_TABLE(${this.createPlaceholder(bindings.length)}, '$[*]' COLUMNS (ordinal FOR ORDINALITY)) AS holo_keys)`
+    let key = 'JSON_UNQUOTE(holo_keys.value)'
+    if (predicate.valueType === 'blob') key = `UNHEX(${key})`
+    if (predicate.valueType === 'integer' || predicate.valueType === 'decimal') {
+      const scale = mysqlKeyDecimalScale(predicate.values)
+      if (scale === undefined) return this.compilePredicate({ kind: 'comparison', column: predicate.column, operator: 'in', value: predicate.values }, bindings)
+      key = `CAST(${key} AS DECIMAL(65, ${scale}))`
+    }
+    const timeZone = getApplicationTimezone()
+    bindings.push(serializeRelationKeys(predicate.values, value => formatWallClockSeconds(value, timeZone)))
+    return `${column} IN (SELECT ${key} FROM JSON_TABLE(${this.createPlaceholder(bindings.length)}, '$[*]' COLUMNS (value JSON PATH '$')) AS holo_keys)`
   }
 
   override compileTableIdentityLookup(tableName: string): CompiledStatement {

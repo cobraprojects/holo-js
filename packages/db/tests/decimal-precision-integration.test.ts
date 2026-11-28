@@ -10,6 +10,20 @@ import { integrationDrivers, openDatabase } from './support/database'
 const drivers = integrationDrivers(['sqlite', 'postgres', 'mysql'])
 
 describe.each(drivers)('decimal precision on %s', (driver) => {
+  it.skipIf(driver !== 'mysql')('matches small decimal keys beyond the prepared statement parameter limit', async () => {
+    const { schema } = await openDatabase(driver)
+    const name = `holo_rate_keys_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+    await schema.createTable(name, table => {
+      table.decimal('rate', 20, 7).primaryKey()
+    })
+    onTestFinished(() => schema.dropTable(name))
+    const rates = defineGeneratedTable(name, { rate: column.decimal(undefined, 20, 7).primaryKey() })
+    const Rate = defineModel(rates, { timestamps: false })
+    await DB.table(rates).insert([{ rate: '0.0000001' }, { rate: '0.0000000' }, { rate: '0.5000000' }, { rate: '1.0000000' }])
+    const keys = [1e-7, '.5', `1.${'0'.repeat(31)}`, ...Array.from({ length: 65_535 }, (_, index) => index + 2)]
+    expect(await Rate.query().whereKey(keys).orderBy('rate').pluck('rate')).toEqual(['0.0000001', '0.5000000', '1.0000000'])
+  })
+
   it('round-trips declared scales through typed queries and models', async () => {
     const { schema } = await openDatabase(driver)
     onTestFinished(() => resetDB())

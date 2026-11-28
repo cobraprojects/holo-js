@@ -5,6 +5,7 @@ import { getApplicationTimezone } from '../applicationTimezone'
 import { formatCalendarDate, startOfDayInTimezone } from '../applicationTime'
 import { createTrustedRawPredicate } from './trustedRawPredicate'
 import { createDateExtremaSelection, createFractionalCountSelection, createMatchingValuesSelection, createStoredTextSelection } from './trustedRawSelection'
+import { compactRelationKeys } from './compactRelationKeys'
 import type { QueryRawSelection, QueryRelationKeysPredicate } from './ast'
 import { isGenuineDatabaseContext } from '../core/genuineContexts'
 import { getRootDatabaseContext } from '../core/contextOwnership'
@@ -100,7 +101,7 @@ import {
 } from './ast'
 import type { SQLQueryCompiler } from './SQLQueryCompiler'
 import type { CursorPaginatedResult, CursorPaginationOptions, PaginatedResult, PaginationOptions, SimplePaginatedResult } from './types'
-import type { AnyColumnDefinition, InferSelect, LogicalColumnKind, TableDefinition } from '../schema/types'
+import type { AnyColumnDefinition, InferSelect, TableDefinition } from '../schema/types'
 import { assertSinglePrimaryKey, listTablePrimaryKeyColumns, resolveTablePrimaryKey, resolveTablePrimaryKeyColumns } from '../schema/tablePrimaryKey'
 import { isAwaitingGeneratedTableIdentity, getConnectionGeneratedTableDefinition } from '../schema/generated'
 import { pageableUnionOutputs, unionCursorStorageTypeAliases, unionOutputName, unionOutputValueColumn } from './unionOutputs'
@@ -143,7 +144,7 @@ import {
 import { createQueryCompiler } from './queryCompilerFactory'
 import { applyTableNameFolding } from '../schema/tableIdentityRegistry'
 import { typedTableOrName } from '../schema/untypedTable'
-import { resolvePlanGeneratedTableIdentities, resolvePlanTableIdentities, resolveTableIdentity, resolvedTableNameFolding } from './tableIdentity'
+import { loadPlanKeyTypes, resolvePlanGeneratedTableIdentities, resolvePlanTableIdentities, resolveTableIdentity, resolvedTableNameFolding } from './tableIdentity'
 import { currentRootTransaction } from '../core/openTransactions'
 import { applyDeferredPredicateNormalizations, copyDeferredPredicateNormalization, deferPredicateNormalization } from './deferredPredicateValues'
 import { assertQueryTablePath, validateQueryPlan } from './validator'
@@ -344,6 +345,7 @@ export class TableQueryBuilder<
   private async bindGeneratedTable(): Promise<void> {
     await resolvePlanGeneratedTableIdentities(this.connection, this.plan)
     this.plan = applyDeferredPredicateNormalizations(this.plan)
+    if (!isSQLiteConnection(this.connection)) await loadPlanKeyTypes(this.connection, this.plan)
   }
 
   private isAwaitingGeneratedTable(): boolean {
@@ -364,7 +366,7 @@ export class TableQueryBuilder<
       }, () => ({ column: resolveColumn() }))))
     }
     const snapshot = this.retainedPredicateValue(value)
-    return this.clone(withPredicate(this.plan, this.withNormalizedValue<QueryPredicate>({
+    return this.clone(withPredicate(this.plan, this.withNormalizedValue<QueryPredicate | QueryRelationKeysPredicate>({
       kind: 'comparison',
       boolean: 'and',
       column: resolveColumn(),
@@ -372,7 +374,16 @@ export class TableQueryBuilder<
       value: snapshot,
     }, () => {
       const column = resolveColumn()
-      return { column, ...this.normalizeComparisonValue(column, snapshot, operator) }
+      const normalized = this.normalizeComparisonValue(column, snapshot, operator)
+      if (operator === 'in' && Array.isArray(normalized.value) && normalized.value.length > 256) {
+        const definition = this.getSourceColumnDefinition(column)
+        const compact = compactRelationKeys(column, definition, normalized.value, normalized.valueType === 'date', this.connection.getDriver())
+        if (compact) {
+          const needsPhysicalType = !definition || (definition.kind === 'text' && isPostgresConnection(this.connection))
+          return needsPhysicalType ? { ...compact, keyTypeTable: this.source.tableName } : compact
+        }
+      }
+      return { column, ...normalized }
     })))
   }
 
@@ -3730,35 +3741,12 @@ function internalSelectionContext(query: TableQueryBuilder<string, Record<string
   return { connection, append: (selection: QueryRawSelection) => append(selection) as TableQueryBuilder<string, Record<string, unknown>> }
 }
 
-const RELATION_KEY_VALUE_TYPES: Partial<Record<LogicalColumnKind, QueryRelationKeysPredicate['valueType']>> = {
-  integer: 'integer',
-  bigInteger: 'integer',
-  decimal: 'decimal',
-  real: 'real',
-  boolean: 'boolean',
-  blob: 'blob',
-  uuid: 'uuid',
-  date: 'date',
-  datetime: 'timestamp',
-  timestamp: 'timestamp',
-}
-
 export function whereRelationKeys<TQuery extends TableQueryBuilder<TableReference, Record<string, unknown>, Record<string, unknown>>>(
   query: TQuery,
   column: string,
   values: readonly unknown[],
 ): TQuery {
-  const filtered = query.where(column, 'in', values)
-  if (values.length <= 256) return filtered as TQuery
-  const normalized = applyDeferredPredicateNormalizations(filtered.getPlan())
-  const predicate = normalized.predicates.at(-1)
-  if (predicate?.kind !== 'comparison' || !Array.isArray(predicate.value)) return filtered as TQuery
-  const name = column.slice(column.lastIndexOf('.') + 1)
-  const definition = query.getPlan().source.table?.columns[name]
-  const valueType = definition?.kind === 'id'
-    ? definition.idStrategy === 'autoIncrement' ? 'integer' : definition.idStrategy === 'uuid' ? 'uuid' : undefined
-    : definition ? RELATION_KEY_VALUE_TYPES[definition.kind] : undefined
-  return query.withPredicates([...query.getPlan().predicates, { kind: 'relation-keys', column, values: predicate.value, valueType }]) as TQuery
+  return query[whereResolvedColumn](() => column, 'in', values) as TQuery
 }
 
 export function addSelectDateExtrema(
