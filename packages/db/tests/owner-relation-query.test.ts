@@ -144,19 +144,24 @@ it.each(integrationDrivers(['sqlite', 'mysql']).flatMap(driver => (['string', 'u
   const children = defineGeneratedTable(`case_children_${randomUUID().replaceAll('-', '')}`, {
     id: column.integer().primaryKey(), parent: column[kind](),
   })
-  const parentType = driver === 'sqlite' ? 'TEXT COLLATE NOCASE' : 'VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci'
+  const parentType = driver === 'sqlite' ? 'TEXT COLLATE NOCASE' : 'VARCHAR(255) CHARACTER SET latin1 COLLATE latin1_swedish_ci'
   await db.executeCompiled({ sql: `CREATE TABLE ${children.tableName} (id INTEGER PRIMARY KEY, parent ${parentType})`, source: 'schema' })
   onTestFinished(() => schema.dropTable(children.tableName))
-  const key = '01ARZ3NDEKTSV4RRFFQ69G5FAV'
+  const key = kind === 'string' ? 'Café' : '01ARZ3NDEKTSV4RRFFQ69G5FAV'
   await db.table(table).insert({ id: 1, name: key })
   await db.table(children).insert([{ id: 1, parent: key.toLowerCase() }, { id: 2, parent: key }])
   const Child = defineModel(children)
-  const Parent = defineModel(table, { relations: { children: hasMany(() => Child, 'parent', 'name') } })
+  const Link = defineModel(table, { name: 'OwnerKeyLink' + children.tableName })
+  const Parent = defineModel(table, { relations: {
+    children: hasMany(() => Child, 'parent', 'name'),
+    linked: hasManyThrough(() => Child, () => Link, 'id', 'parent', 'id', 'name'),
+  } })
   const owner = await Parent.findOrFail(1)
   const query = await holoRuntimeInternals.relationQuery(owner, 'children')
   const loaded = (await owner.load('children')).children.map(row => row.id)
   expect(loaded).toEqual([2])
   expect(await query.pluck('id')).toEqual(loaded)
+  expect(await (await holoRuntimeInternals.relationQuery(owner, 'linked')).pluck('id')).toEqual(loaded)
   expect((await query.paginate(1)).meta.total).toBe(1)
 })
 
@@ -169,7 +174,9 @@ it.each(integrationDrivers(['sqlite', 'postgres', 'mysql']))('preserves the sele
     latest: latestOfMany(() => Member, 'name', 'name'),
     linked: hasManyThrough(() => Member, () => Member, 'name', 'name', 'name', 'name'),
   } })
-  const owner = await Owner.findOrFail(1)
+  const owner = await Owner.with('members').firstOrFail()
+  // @ts-expect-error eager loading preserves the owner's declared relationship names
+  await expect(holoRuntimeInternals.relationQuery(owner, 'missing')).rejects.toThrow(/not defined/)
   const members = (await holoRuntimeInternals.relationQuery(owner, 'members')).getTableQueryBuilder()
   const both = members.where('id', 1).orWhere('id', 2).orderBy('id')
   const firstMember = await both.cursorPaginate(1)
@@ -178,6 +185,8 @@ it.each(integrationDrivers(['sqlite', 'postgres', 'mysql']))('preserves the sele
   const filtered = members.where('id', 1).orWhere('id', 3)
   expect(await filtered.pluck('id')).toEqual([1])
   expect((await filtered.update({ active: true })).affectedRows).toBe(1)
+  expect((await members.distinct().orderBy('name').orderBy('id').limit(1).update({ active: false })).affectedRows).toBe(1)
+  expect(await db.table(table).where('active', true).count()).toBe(0)
   expect((await members.groupBy('id').having('id', '>', 10).delete()).affectedRows).toBe(0)
   const linked = await holoRuntimeInternals.relationQuery(owner, 'linked')
   const first = await linked.cursorPaginate(1)
@@ -186,7 +195,7 @@ it.each(integrationDrivers(['sqlite', 'postgres', 'mysql']))('preserves the sele
   expect(second.nextCursor).toBeTruthy()
   const ordered = members.select('id as rank').orderBy('rank', 'desc').limit(1)
   expect((await ordered.update({ active: true })).affectedRows).toBe(1)
-  expect(await db.table(table).where('active', true).orderBy('id').pluck('id')).toEqual([1, 2])
+  expect(await db.table(table).where('active', true).orderBy('id').pluck('id')).toEqual([2])
   const latest = await holoRuntimeInternals.relationQuery(owner, 'latest')
   expect((await latest.delete()).affectedRows).toBe(1)
   expect(await db.table(table).orderBy('id').pluck('id')).toEqual([1, 3])

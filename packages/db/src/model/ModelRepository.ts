@@ -14,7 +14,7 @@ import { isDecimalKeyText, normalizeDialectReadValue, readsAsInteger, storesDate
 import { resolveModelRowKey } from './defineModelHelpers'
 import { createSelectQueryPlan, createTableSource, withLockMode, withOneOfManyAggregateMarker, withScalarExtremum, withScalarSelections } from '../query/ast'
 import { commitFailureRestoreFor } from '../core/commitFailureCallbacks'
-import { Entity, captureEntityWriteState, copyEntitySerializationOverrides, createEntityCommitRestore, getEntityKeyForSave, restoreEntityWriteState } from './Entity'
+import { Entity, type ModelBase, captureEntityWriteState, copyEntitySerializationOverrides, createEntityCommitRestore, getEntityKeyForSave, restoreEntityWriteState } from './Entity'
 import { assertAttributeNameAllowed, assertColumnWritable, canonicalStoredKey, ownEntry, type RejectedGeneratedColumns, snapshotAttributes, valuesAreEqual } from './entityRuntime'
 import { StoredKeyMap, StoredKeySet, type StoredKeyOptions } from './storedKeyCollections'
 import { PivotMutation } from './PivotMutation'
@@ -170,7 +170,7 @@ const buildOwnerRelationQuery = Symbol('buildOwnerRelationQuery')
 export function relationQuery<TTable extends TableDefinition, TRelations extends RelationMap, TName extends {
   [K in keyof TRelations]: TRelations[K] extends { kind: 'morphTo' } ? never : K
 }[keyof TRelations] & string>(
-  owner: Entity<TTable, TRelations>,
+  owner: ModelBase<TTable, TRelations>,
   name: TName,
 ): Promise<OwnerRelationQuery<TRelations[TName]>> {
   const repository = owner.getRepository() as ModelRepository<TTable>
@@ -1672,7 +1672,7 @@ export class ModelRepository<
     return this.createPivotMutation(entity, relationName).toggle(ids)
   }
 
-  async [buildOwnerRelationQuery](owner: Entity<TTable>, name: string): Promise<ModelQueryBuilder> {
+  async [buildOwnerRelationQuery](owner: ModelBase<TTable>, name: string): Promise<ModelQueryBuilder> {
     const relation = this.getRelationDefinition(name)
     if (relation.kind === 'morphTo') throw new RelationError(`Relation "${name}" has no fixed target model.`)
 
@@ -2567,7 +2567,7 @@ export class ModelRepository<
   }
 
   private getRelationParentValue(
-    entity: Entity<TTable>,
+    entity: ModelBase<TTable>,
     relation: RelationDefinition,
   ): unknown {
     switch (relation.kind) {

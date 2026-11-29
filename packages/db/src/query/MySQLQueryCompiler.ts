@@ -138,7 +138,7 @@ export class MySQLQueryCompiler extends SQLQueryCompiler {
   }
 
   protected override compileExactTextKey(expression: string): string {
-    return `CAST(${expression} AS BINARY)`
+    return `CAST(CONVERT(${expression} USING utf8mb4) AS BINARY)`
   }
 
   protected override compileTextKey(expression: string): string {

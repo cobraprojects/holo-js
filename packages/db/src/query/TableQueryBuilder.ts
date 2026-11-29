@@ -412,7 +412,19 @@ export class TableQueryBuilder<
     let alias = '__holo_mutation_key'
     while (outputs.has(alias)) alias += '_'
     const selected = this.plan.selections.filter(selection => selection.kind !== 'column' || selection.alias)
-    const targets = appendSelections({ ...this.plan, selections: selected }, [`${column} as ${alias}`])
+    const targetColumns = [`${column} as ${alias}`]
+    if (this.plan.distinct) {
+      const aliases = new Set(selected.map(selectionOutputName))
+      let index = 0
+      for (const order of this.plan.orderBy) {
+        if (order.kind !== 'column') throw new SecurityError('Ordered DISTINCT relationship writes require column ordering.')
+        if (aliases.has(order.column)) continue
+        while (outputs.has(`__holo_mutation_order_${index}`)) index += 1
+        targetColumns.push(`${order.column} as __holo_mutation_order_${index++}`)
+        aliases.add(order.column)
+      }
+    }
+    const targets = appendSelections({ ...this.plan, selections: selected }, targetColumns)
     return this.clone(withPredicate(createSelectQueryPlan(this.source), {
       kind: 'subquery', column, operator: 'in', subquery: targets, mutationTargetKey: alias,
     }))
