@@ -13,7 +13,7 @@ import {
   resolveCursorPaginationOptions,
 } from '../query/pagination'
 import { queryBatches, visitRows } from '../query/traversal'
-import { aliasTableSource, projectModelRows, resolveAggregateSource, TableQueryBuilder, whereResolvedColumn } from '../query/TableQueryBuilder'
+import { aliasTableSource, projectModelRows, resolveAggregateSource, scopeOwnerWrites, TableQueryBuilder, whereResolvedColumn } from '../query/TableQueryBuilder'
 import { isAwaitingGeneratedTableIdentity } from '../schema/generated'
 import { knownJoinedColumns, resolveSourceColumnName, selectionOutputName, selectsJoinedColumn } from '../query/modelRowProjection'
 import { readAllColumnsSelectionTable } from '../query/ast'
@@ -108,6 +108,14 @@ const MANY_TO_MANY_RELATION_KINDS: readonly RelationDefinition['kind'][] = ['bel
 type TableQueryPredicates<TTable extends TableDefinition> =
   ReturnType<TableQueryBuilder<TTable, Record<string, unknown>>['getPlan']>['predicates']
 
+export const bindOwnerRelation = Symbol('bindOwnerRelation')
+
+interface OwnerRelationProjection {
+  readonly linkCursorKeys?: readonly string[]
+  readonly selections: readonly string[]
+  readonly extract?: (row: Record<string, unknown>) => readonly [string, unknown]
+}
+
 export const whereIntegerKeysIn = Symbol('whereIntegerKeysIn')
 export const withoutRelationLoads = Symbol('withoutRelationLoads')
 export const loadRelationsOn = Symbol('loadRelationsOn')
@@ -139,6 +147,8 @@ class ModelQueryBuilderBase<
   TScopes extends ModelScopesDefinition = EmptyScopeMap,
   TJoinedTables extends string = never,
 > {
+  readonly #ownerRelation?: OwnerRelationProjection
+
   constructor(
     private readonly repository: ModelRepository<TTable, TScopes>,
     private readonly tableQuery: TableQueryBuilder<TTable, Record<string, unknown>>,
@@ -148,7 +158,9 @@ class ModelQueryBuilderBase<
     private readonly queryCasts: Readonly<Record<string, ModelCastDefinition>> = {},
     private readonly scopePredicates: TableQueryPredicates<TTable> = [],
     private readonly softDeleteMode: 'with' | 'without' | 'only' = 'with',
+    ownerRelation?: OwnerRelationProjection,
   ) {
+    this.#ownerRelation = ownerRelation
     const scopes = this.repository.definition.scopes as Readonly<Record<string, ModelScopeFunction>>
     for (const [name, scope] of Object.entries(scopes)) {
       Object.defineProperty(this, name, {
@@ -176,14 +188,14 @@ class ModelQueryBuilderBase<
     const predicates = this.tableQuery.getPlan().predicates
     let query = this.tableQuery.withPredicates([
       ...this.scopePredicates,
-      ...(predicates.length > 0 ? [{ kind: 'group' as const, predicates }] : []),
+      ...(!this.#ownerRelation && predicates.length > 0 ? [{ kind: 'group' as const, predicates }] : []),
     ])
     if (column && this.softDeleteMode !== 'with') {
       const source = query.getPlan().source
       const reference = `${source.alias ?? source.tableName}.${column}` as never
       query = this.softDeleteMode === 'only' ? query.whereNotNull(reference) : query.whereNull(reference)
     }
-    return query
+    return this.#ownerRelation ? scopeOwnerWrites(query, this.repository.definition.primaryKey, predicates) : query
   }
 
   private selectJoinedCursorColumns(): {
@@ -192,9 +204,11 @@ class ModelQueryBuilderBase<
   } {
     const plan = this.tableQuery.getPlan()
     const aliasedColumns = new Set(plan.selections.flatMap(selection => selection.kind === 'column' && selection.alias ? [selection.column] : []))
-    const joinedOrders = plan.joins.length === 0
-      ? []
-      : plan.orderBy.flatMap(order => order.kind === 'column' && typeof resolveSourceColumnName(plan.source, order.column) === 'undefined' && !aliasedColumns.has(order.column) && selectsJoinedColumn(plan, order.column) ? [order.column] : [])
+    const joinedOrders = plan.orderBy.flatMap(order => {
+      if (!plan.joins.length || order.kind !== 'column' || aliasedColumns.has(order.column) || resolveSourceColumnName(plan.source, order.column) !== undefined) return []
+      const pivotOrder = this.#ownerRelation?.linkCursorKeys && (order.column.startsWith('__holo_pivot.') || this.#ownerRelation.linkCursorKeys.includes(order.column))
+      return pivotOrder || selectsJoinedColumn(plan, order.column) ? [order.column] : []
+    })
     if (joinedOrders.length === 0) return { query: this, cursorColumns: [] }
     if (plan.distinct || plan.groupBy.length > 0) {
       throw new CompilerError(`Cannot cursor paginate a distinct or grouped joined "${plan.source.tableName}" model query by "${joinedOrders[0]}". Select it under an alias and order by that alias.`)
@@ -238,7 +252,9 @@ class ModelQueryBuilderBase<
   }
 
   private getModelRowsQuery(): TableQueryBuilder<TTable, Record<string, unknown>> {
-    return this.getTableQueryBuilder()[projectModelRows]().query
+    const query = this.getTableQueryBuilder()
+    const selections = this.#ownerRelation?.selections
+    return (selections?.length ? query.addSelect(...selections as never[]) : query)[projectModelRows]().query
   }
 
   private assertModelRowSelections(): void {
@@ -247,6 +263,7 @@ class ModelQueryBuilderBase<
 
   applyGlobalScope(scope: (query: ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>) => ModelQueryBuilder<TTable, TRelations, TLoaded>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
     const query = scope(this.asScopedBuilder())
+    if (this.#ownerRelation && this.#ownerRelation !== query.#ownerRelation) throw new RelationError('The scope must return a query for the same owner relationship.')
     const predicates = query.tableQuery.getPlan().predicates
     return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
       this.repository,
@@ -257,6 +274,28 @@ class ModelQueryBuilderBase<
       query.queryCasts,
       [...query.scopePredicates, ...(predicates.length > 0 ? [{ kind: 'group' as const, predicates }] : [])],
       query.softDeleteMode,
+      this.#ownerRelation,
+    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+  }
+
+  [bindOwnerRelation](
+    bind: (table: TableQueryBuilder<TTable, Record<string, unknown>>) => TableQueryBuilder<TTable, Record<string, unknown>>,
+    projection: OwnerRelationProjection = { selections: [] },
+  ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    if (this.tableQuery.getPlan().unions.length) throw new RelationError('An owner relationship cannot include an unscoped union.')
+    const predicates = this.tableQuery.getPlan().predicates
+    const table = bind(this.tableQuery.withPredicates([]))
+    const ownerPredicates = table.getPlan().predicates
+    return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
+      this.repository,
+      scopeOwnerWrites(table.withPredicates([]), this.repository.definition.primaryKey),
+      this.eagerLoads,
+      this.relationFilters,
+      this.aggregateLoads,
+      this.queryCasts,
+      [...this.scopePredicates, ...[predicates, ownerPredicates].filter(group => group.length).map(group => ({ kind: 'group' as const, predicates: group }))],
+      this.softDeleteMode,
+      projection,
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   }
 
@@ -294,6 +333,7 @@ class ModelQueryBuilderBase<
   }
 
   from(table: string): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    if (this.#ownerRelation) throw new RelationError('Changing the relationship source would discard its owner constraint.')
     return this.clone(this.tableQuery.from(table) as unknown as TableQueryBuilder<TTable, Record<string, unknown>>)
   }
 
@@ -527,10 +567,12 @@ class ModelQueryBuilderBase<
   // TLoaded is dropped so the type does not claim relations are loaded when
   // the excluded scope may have been the one that added them.
   withoutGlobalScope(name: string): ModelQueryBuilder<TTable, TRelations, unknown, TScopes> {
+    if (this.#ownerRelation) throw new RelationError('Removing global scopes would discard the relationship constraints.')
     return this.repository.queryWithoutGlobalScope(name) as ModelQueryBuilder<TTable, TRelations, unknown, TScopes>
   }
 
   withoutGlobalScopes(names?: readonly string[]): ModelQueryBuilder<TTable, TRelations, unknown, TScopes> {
+    if (this.#ownerRelation) throw new RelationError('Removing global scopes would discard the relationship constraints.')
     return this.repository.queryWithoutGlobalScopes(names) as ModelQueryBuilder<TTable, TRelations, unknown, TScopes>
   }
 
@@ -597,6 +639,7 @@ class ModelQueryBuilderBase<
       }),
       this.scopePredicates,
       this.softDeleteMode,
+      this.#ownerRelation,
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   }
 
@@ -634,6 +677,7 @@ class ModelQueryBuilderBase<
       this.queryCasts,
       this.scopePredicates,
       this.softDeleteMode,
+      this.#ownerRelation,
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   }
 
@@ -907,12 +951,14 @@ class ModelQueryBuilderBase<
   union<TSubTable extends TableDefinition>(
     query: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    if (this.#ownerRelation) throw new RelationError('Changing the relationship source would discard its owner constraint.')
     return this.clone(this.tableQuery.union(this.normalizeExistsSubquery(query)))
   }
 
   unionAll<TSubTable extends TableDefinition>(
     query: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    if (this.#ownerRelation) throw new RelationError('Changing the relationship source would discard its owner constraint.')
     return this.clone(this.tableQuery.unionAll(this.normalizeExistsSubquery(query)))
   }
 
@@ -1117,6 +1163,7 @@ class ModelQueryBuilderBase<
       this.queryCasts,
       this.scopePredicates,
       this.softDeleteMode,
+      this.#ownerRelation,
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   }
 
@@ -1419,11 +1466,18 @@ class ModelQueryBuilderBase<
   ): Promise<ModelCollection<TTable, TRelations, EntityWithLoaded<TTable, TRelations, TLoaded>, TScopes>> {
     const hasQueryCasts = Object.keys(this.queryCasts).length > 0
     const entities = await Promise.all(
-      rows.map(row => (
-        hasQueryCasts
-          ? this.repository.retrieveWithCasts(row, this.queryCasts)
-          : this.repository.retrieve(row)
-      )),
+      rows.map(row => {
+        const attributes = this.#ownerRelation?.extract ? { ...row } : row
+        const pivot = this.#ownerRelation?.extract?.(attributes)
+        const retrieved = hasQueryCasts
+          ? this.repository.retrieveWithCasts(attributes, this.queryCasts)
+          : this.repository.retrieve(attributes)
+        if (!pivot) return retrieved
+        return retrieved.then(entity => {
+          entity.setRelation(pivot[0], pivot[1])
+          return entity
+        })
+      }),
     ) as unknown as Entity<TTable, TRelations>[]
     this.repository.attachCollection(entities)
     await this.repository.loadRelations(entities, this.eagerLoads)
@@ -1578,9 +1632,14 @@ class ModelQueryBuilderBase<
     assertPositiveInteger(perPage, 'Per-page value', message => new HydrationError(message))
     resolveCursorPaginationOptions(options, message => new HydrationError(message))
     await this.repository.resolveTableIdentity()
-    const ordered = this.tableQuery.getPlan().orderBy.length === 0
+    const linkKeys = this.#ownerRelation?.linkCursorKeys
+    if (linkKeys?.length === 0) throw new RelationError('Cursor pagination requires a unique, non-null key on the linking table.')
+    let ordered = this.tableQuery.getPlan().orderBy.length === 0
       ? this.orderBy(this.repository.definition.primaryKey as never)
       : this
+    for (const key of linkKeys ?? []) {
+      if (!ordered.tableQuery.getPlan().orderBy.some(order => order.kind === 'column' && order.column === key)) ordered = ordered.orderBy(key as never)
+    }
     const { query, cursorColumns } = ordered.selectJoinedCursorColumns()
     const page = await query.getModelRowsQuery().cursorPaginate<ModelRecord<TTable>>(perPage, cursor, options)
     const strippedColumns = [...hiddenColumns, ...cursorColumns]
@@ -2034,6 +2093,7 @@ class ModelQueryBuilderBase<
       this.queryCasts,
       this.scopePredicates,
       softDeleteMode,
+      this.#ownerRelation,
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   }
 
@@ -2061,6 +2121,7 @@ class ModelQueryBuilderBase<
       this.queryCasts,
       this.scopePredicates,
       this.softDeleteMode,
+      this.#ownerRelation,
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   }
 
@@ -2082,6 +2143,7 @@ class ModelQueryBuilderBase<
       this.queryCasts,
       this.scopePredicates,
       this.softDeleteMode,
+      this.#ownerRelation,
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   }
 

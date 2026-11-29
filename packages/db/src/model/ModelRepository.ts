@@ -7,13 +7,14 @@ import { nestedTableNames, sameTable } from '../query/requalifyAliasedSource'
 import { selectionOutputName } from '../query/modelRowProjection'
 import { getLoadedColumnListing, getLoadedTableDefinition, loadColumnListing, loadColumnSqlTypes, loadTableDefinition } from '../schema/columnListing'
 import { getConnectionGeneratedTableDefinition, isUnresolvedGeneratedPrimaryKey } from '../schema/generated'
+import { listTablePrimaryKeyColumns } from '../schema/tablePrimaryKey'
 import { typedTableOrName } from '../schema/untypedTable'
 import { textMatchesAnyNumber } from '../schema/connectionDialect'
-import { normalizeDialectReadValue, storesDate, storesJson, storesText } from '../schema/normalization'
+import { isDecimalKeyText, normalizeDialectReadValue, readsAsInteger, storesDate, storesJson, storesText } from '../schema/normalization'
 import { resolveModelRowKey } from './defineModelHelpers'
 import { createSelectQueryPlan, createTableSource, withLockMode, withOneOfManyAggregateMarker, withScalarExtremum, withScalarSelections } from '../query/ast'
 import { commitFailureRestoreFor } from '../core/commitFailureCallbacks'
-import { Entity, captureEntityWriteState, copyEntitySerializationOverrides, createEntityCommitRestore, getEntityKeyForSave, restoreEntityWriteState } from './Entity'
+import { Entity, type ModelBase, captureEntityWriteState, copyEntitySerializationOverrides, createEntityCommitRestore, getEntityKeyForSave, restoreEntityWriteState } from './Entity'
 import { assertAttributeNameAllowed, assertColumnWritable, canonicalStoredKey, ownEntry, type RejectedGeneratedColumns, snapshotAttributes, valuesAreEqual } from './entityRuntime'
 import { StoredKeyMap, StoredKeySet, type StoredKeyOptions } from './storedKeyCollections'
 import { PivotMutation } from './PivotMutation'
@@ -24,7 +25,7 @@ import { isUniqueConstraintError } from './constraintErrors'
 import { listDynamicRelationNames, resolveDynamicRelation } from './dynamicRelations'
 import { normalizeQualifiedRelationKeys } from './qualifiedRelationKeys'
 import { areModelGuardsDisabled, withoutModelEvents } from './eventState'
-import { ModelQueryBuilder, loadRelationsOn, whereIntegerKeysIn, withoutRelationLoads } from './ModelQueryBuilder'
+import { ModelQueryBuilder, bindOwnerRelation, loadRelationsOn, whereIntegerKeysIn, withoutRelationLoads } from './ModelQueryBuilder'
 import { ModelEventDispatcher } from './ModelEventDispatcher'
 import { ModelValueTransformer } from './ModelValueTransformer'
 import {
@@ -49,6 +50,7 @@ import type {
   ModelRecord,
   ModelReference,
   RelationDefinition,
+  OwnerRelationQuery,
   RelationAggregateKind,
   ModelUpdatePayload,
   EmptyScopeMap,
@@ -83,6 +85,20 @@ type AggregateLoad = {
 type PivotRelationDefinition = Extract<RelationDefinition, { kind: 'belongsToMany' | 'morphToMany' | 'morphedByMany' }>
 type ThroughRelationDefinition = Extract<RelationDefinition, { kind: 'hasOneThrough' | 'hasManyThrough' }>
 type PivotMutationRelationDefinition = PivotRelationDefinition
+
+function usesStoredTextKey(column: AnyColumnDefinition | undefined): boolean {
+  if (!column) return false
+  const kind = column.kind === 'id' ? column.idStrategy : column.kind
+  return storesText(column) || kind === 'ulid' || kind === 'uuid' || kind === 'snowflake' || kind === 'enum'
+}
+
+function linkCursorKeyColumns(table: TableDefinition): readonly string[] {
+  const primaryKey = listTablePrimaryKeyColumns(table)
+  if (primaryKey.length) return primaryKey
+  const uniqueColumn = Object.values(table.columns).find(column => column.unique && !column.nullable)
+  if (uniqueColumn) return [uniqueColumn.name]
+  return table.indexes.find(index => index.unique && index.columns.every(name => ownEntry(table.columns, name)?.nullable === false))?.columns ?? []
+}
 
 function findWriteColumn(definition: AnyModelDefinition, key: string, rejected: RejectedGeneratedColumns) {
   const attribute = key.includes('->') ? key.split('->')[0]! : key
@@ -147,6 +163,18 @@ type PivotKeyColumns = {
   readonly parentKey: AnyColumnDefinition | undefined
   readonly relatedKey: AnyColumnDefinition | undefined
   readonly introspected: boolean
+}
+
+const buildOwnerRelationQuery = Symbol('buildOwnerRelationQuery')
+
+export function relationQuery<TTable extends TableDefinition, TRelations extends RelationMap, TName extends {
+  [K in keyof TRelations]: TRelations[K] extends { kind: 'morphTo' } ? never : K
+}[keyof TRelations] & string>(
+  owner: ModelBase<TTable, TRelations>,
+  name: TName,
+): Promise<OwnerRelationQuery<TRelations[TName]>> {
+  const repository = owner.getRepository() as ModelRepository<TTable>
+  return repository[buildOwnerRelationQuery](owner, name) as unknown as Promise<OwnerRelationQuery<TRelations[TName]>>
 }
 
 export class ModelRepository<
@@ -772,15 +800,25 @@ export class ModelRepository<
     const parentColumn = relation.kind === 'morphOneOfMany' ? relation.morphIdColumn : relation.foreignKey
     const peers = this.whereParentKey(this.createOneOfManyPeers(relation, related, peersAlias, constraint), related.definition.table, parentColumn, relation.localKey, parentAlias, `${peersAlias}.${parentColumn}`)
     const primaryKey = related.definition.primaryKey
-    const direction = relation.aggregate === 'max' ? 'desc' : 'asc'
-    const chosenKey = peers
-      .whereNotNull(`${peersAlias}.${relation.aggregateColumn}` as never)
-      .orderBy(`${peersAlias}.${relation.aggregateColumn}` as never, direction)
-      .orderBy(`${peersAlias}.${primaryKey}` as never, direction)
-      .limit(1)
-      .select(`${peersAlias}.${primaryKey}` as never)
+    const chosenKey = this.oneOfManyWinner(relation, related, peersAlias, peers)
     const candidateSource = candidates.getPlan().source
     return candidates.whereSub(`${candidateSource.alias ?? candidateSource.tableName}.${primaryKey}` as never, '=', chosenKey as TableQueryBuilder<TableDefinition, Record<string, unknown>>)
+  }
+
+  private oneOfManyWinner(
+    relation: Extract<RelationDefinition, { kind: 'hasOneOfMany' | 'morphOneOfMany' }>,
+    related: ModelRepository,
+    alias: string,
+    peers: TableQueryBuilder<TableDefinition, Record<string, unknown>>,
+  ): TableQueryBuilder<TableDefinition, Record<string, unknown>> {
+    const primaryKey = related.definition.primaryKey
+    const direction = relation.aggregate === 'max' ? 'desc' : 'asc'
+    return peers
+      .whereNotNull(`${alias}.${relation.aggregateColumn}` as never)
+      .orderBy(`${alias}.${relation.aggregateColumn}` as never, direction)
+      .orderBy(`${alias}.${primaryKey}` as never, direction)
+      .limit(1)
+      .select(`${alias}.${primaryKey}` as never)
   }
 
   private createOneOfManyPeers(
@@ -1634,6 +1672,124 @@ export class ModelRepository<
     return this.createPivotMutation(entity, relationName).toggle(ids)
   }
 
+  async [buildOwnerRelationQuery](owner: ModelBase<TTable>, name: string): Promise<ModelQueryBuilder> {
+    const relation = this.getRelationDefinition(name)
+    if (relation.kind === 'morphTo') throw new RelationError(`Relation "${name}" has no fixed target model.`)
+
+    const connection = this.getConnection()
+    const repositoryFor = (target: () => ModelDefinitionLike) => {
+      const definition = getModelDefinition(target())
+      return ModelRepository.from(definition, definition.connectionName && definition.connectionName !== connection.getConnectionName() ? undefined : connection)
+    }
+    const relationTable = async (repository: ModelRepository) => {
+      const { definition } = repository
+      if (!definition.untyped) return definition.table
+      const table = await loadTableDefinition(repository.getConnection(), definition.table.tableName)
+      if (!table) throw new RelationError(`Cannot resolve the table for model "${definition.name}".`)
+      return table
+    }
+    const related = repositoryFor(relation.related)
+    const relatedTable = await relationTable(related)
+    const query = this.applyRelationConstraint(relation, related)
+    const source = query.getTableQueryBuilder().getPlan().source
+    const binding = source.alias ?? source.tableName
+    const value = this.getRelationParentValue(owner, relation)
+    const forOwner = <TQueryTable extends string | TableDefinition>(rows: TableQueryBuilder<TQueryTable>, column: string, definition: AnyColumnDefinition | undefined) => {
+      const keys = keysForColumn(value == null ? [] : [value], definition, related.getConnection().getDriver())
+      if (!keys.length) return rows.where(column as never, 'in', [null])
+      if (usesStoredTextKey(definition)) {
+        return rows.withPredicates([...rows.getPlan().predicates, { kind: 'comparison', column, operator: 'in', value: keys, valueType: 'exactText' }])
+      }
+      return rows.where(column as never, 'in', keys)
+    }
+    const qualified = (column: string) => `${binding}.${column}`
+
+    const joinKeyCasts = (source: AnyColumnDefinition | undefined, target: string) => {
+      const definition = ownEntry(relatedTable.columns, target)
+      return {
+        left: sourceKeyCast(source, definition) ?? (usesStoredTextKey(definition) ? 'exactText' as const : undefined),
+        right: usesStoredTextKey(definition) ? 'exactText' as const : undefined,
+      }
+    }
+
+    const selectRelated = (rows: TableQueryBuilder<TableDefinition>) => rows.getPlan().selections.length ? rows : rows.select(qualified('*'))
+
+    if (relation.kind === 'hasOneThrough' || relation.kind === 'hasManyThrough') {
+      const through = repositoryFor(relation.through)
+      if (through.getConnectionName() !== related.getConnectionName()) throw new RelationError(`Relation "${name}" requires a join across database connections.`)
+      const throughTable = await relationTable(through)
+      const links = through.query().getTableQueryBuilder()
+      if (links.getPlan().unions.length) throw new RelationError('An owner relationship cannot include an unscoped through union.')
+      const table = links.getPlan().source.alias ?? links.getTableName()
+      const link = '__holo_through_key'
+      const keys = linkCursorKeyColumns(throughTable)
+      const aliases = keys.map((_, index) => `__holo_through_${index}`)
+      const scoped = forOwner(links, `${table}.${relation.firstKey}`, ownEntry(throughTable.columns, relation.firstKey))
+        .select(`${table}.${relation.secondLocalKey} as ${link}`, ...keys.map((key, index) => `${table}.${key} as ${aliases[index]}`))
+      return query[bindOwnerRelation](rows => joinOnKeyColumns(selectRelated(rows), scoped, `__holo_through.${link}`, qualified(relation.secondKey),
+        joinKeyCasts(ownEntry(throughTable.columns, relation.secondLocalKey), relation.secondKey), '__holo_through'), {
+        selections: [], linkCursorKeys: aliases.map(alias => `__holo_through.${alias}`),
+      })
+    }
+
+    if (relation.kind === 'belongsToMany' || relation.kind === 'morphToMany' || relation.kind === 'morphedByMany') {
+      if (related.getConnectionName() !== connection.getConnectionName()) throw new RelationError(`Relation "${name}" requires a pivot join across database connections.`)
+      const parent = this.pivotParentColumn(relation)
+      const target = this.pivotRelatedColumn(relation)
+      const pivot = this.createPivotQuery(relation, related)
+      const table = this.resolvePivotTable(relation.pivotTable, connection)
+      const definition = typeof table === 'string' ? await loadTableDefinition(connection, table) : table
+      if (!definition) throw new RelationError(`Cannot resolve the pivot table for relation "${name}".`)
+      const columns = this.getPivotSelection(relation, relation.kind === 'belongsToMany' ? [parent, target] : [parent, target, relation.morphTypeColumn])
+      const pivotKeys = linkCursorKeyColumns(definition)
+      const selected = [...new Set([...columns, ...relation.pivotOrderBy.map(order => order.column), ...pivotKeys])]
+      const reserved = new Set(Object.keys(relatedTable.columns).map(column => column.toLowerCase()))
+      let index = 0
+      const aliases = new Map(selected.map(column => {
+        let alias: string
+        do { alias = `__holo_pivot_${index++}` } while (reserved.has(alias))
+        return [column, alias] as const
+      }))
+      const alias = (column: string) => aliases.get(column)!
+      const readPivotRow = this.pivotKeyReader([
+        [parent, this.definition.table, relation.parentKey, typeof table === 'string' ? ownEntry(definition.columns, parent) : undefined],
+        [target, related.definition.table, relation.relatedKey, typeof table === 'string' ? ownEntry(definition.columns, target) : undefined],
+      ])
+      const links = forOwner(pivot, parent, ownEntry(definition.columns, parent))
+        .select(...selected.map(column => `${column} as ${alias(column)}`))
+      return query[bindOwnerRelation](rows => {
+        let joined = joinOnKeyColumns(selectRelated(rows), links as TableQueryBuilder<TableDefinition>, `__holo_pivot.${alias(target)}`, qualified(relation.relatedKey),
+          joinKeyCasts(ownEntry(definition.columns, target), relation.relatedKey), '__holo_pivot')
+        for (const order of relation.pivotOrderBy) joined = joined.orderBy(`__holo_pivot.${alias(order.column)}`, order.direction)
+        return joined
+      }, {
+        linkCursorKeys: pivotKeys.map(column => `__holo_pivot.${alias(column)}`),
+        selections: columns.map(column => `__holo_pivot.${alias(column)} as ${alias(column)}`),
+        extract: row => {
+          const attributes: Record<string, unknown> = {}
+          for (const column of columns) {
+            attributes[column] = row[alias(column)]
+            delete row[alias(column)]
+          }
+          return [relation.pivotAccessor, this.extractPivotAttributes(readPivotRow(attributes), relation)]
+        },
+      })
+    }
+
+    const column = relation.kind === 'belongsTo' ? relation.ownerKey : 'morphIdColumn' in relation ? relation.morphIdColumn : relation.foreignKey
+    const definition = ownEntry(relatedTable.columns, column)
+    return query[bindOwnerRelation](rows => {
+      let scoped = forOwner(rows, qualified(column), definition)
+      if ('morphTypeColumn' in relation) scoped = scoped.where(qualified(relation.morphTypeColumn), this.getMorphTypeValue())
+      if (relation.kind === 'hasOneOfMany' || relation.kind === 'morphOneOfMany') {
+        const peersAlias = '__holo_one_of_many'
+        const peers = forOwner(this.createOneOfManyPeers(relation, related, peersAlias), `${peersAlias}.${column}`, definition)
+        scoped = scoped.whereSub(qualified(related.definition.primaryKey), '=', this.oneOfManyWinner(relation, related, peersAlias, peers))
+      }
+      return scoped
+    })
+  }
+
   private async loadRelation(
     entities: readonly Entity<TTable>[],
     relationName: string,
@@ -2411,7 +2567,7 @@ export class ModelRepository<
   }
 
   private getRelationParentValue(
-    entity: Entity<TTable>,
+    entity: ModelBase<TTable>,
     relation: RelationDefinition,
   ): unknown {
     switch (relation.kind) {
@@ -3290,13 +3446,14 @@ export class ModelRepository<
     }
     const pivot = await this.loadPivotKeyColumns(relation)
     const selection = this.getPivotSelection(relation, relation.kind === 'belongsToMany' ? [parentColumn, relatedColumn] : [parentColumn, relatedColumn, relation.morphTypeColumn])
-    const rows = await loadRelationKeyChunks(keysForColumn(parentKeys, pivot.parentKey ?? ownEntry(this.definition.table.columns, relation.parentKey), this.getConnection().getDriver()), false, async chunk => this.readPivotKeys(
-      await this.createPivotQuery(relation, related).select(...selection).where(parentColumn, 'in', chunk).get<Record<string, unknown>>(),
-      [
-        [parentColumn, this.definition.table, relation.parentKey, pivot.introspected ? pivot.parentKey : undefined],
-        [relatedColumn, related.definition.table, relation.relatedKey, pivot.introspected ? pivot.relatedKey : undefined],
-      ],
-    ))
+    const readPivotRow = this.pivotKeyReader([
+      [parentColumn, this.definition.table, relation.parentKey, pivot.introspected ? pivot.parentKey : undefined],
+      [relatedColumn, related.definition.table, relation.relatedKey, pivot.introspected ? pivot.relatedKey : undefined],
+    ])
+    const rows = await loadRelationKeyChunks(keysForColumn(parentKeys, pivot.parentKey ?? ownEntry(this.definition.table.columns, relation.parentKey), this.getConnection().getDriver()), false, async chunk => {
+      const records = await this.createPivotQuery(relation, related).select(...selection).where(parentColumn, 'in', chunk).get<Record<string, unknown>>()
+      return records.map(readPivotRow)
+    })
     return { rows, related, pivot, options: this.pivotKeyOptions(relation, pivot.parentKey) }
   }
 
@@ -3383,20 +3540,22 @@ export class ModelRepository<
     )
   }
 
-  private readPivotKeys(
-    rows: readonly Record<string, unknown>[],
+  private pivotKeyReader(
     keys: readonly (readonly [pivotColumn: string, ownerTable: TableDefinition, ownerColumn: string, introspected: AnyColumnDefinition | undefined])[],
-  ): Record<string, unknown>[] {
+  ): (row: Record<string, unknown>) => Record<string, unknown> {
     const dialect = this.getConnection().getDriver() as SchemaDialectName
     const columns = keys.map(([pivotColumn, ownerTable, ownerColumn, introspected]) => [pivotColumn, ownEntry(ownerTable.columns, ownerColumn), introspected] as const)
-    return rows.map(row => {
+    return row => {
       const read = { ...row }
       for (const [pivotColumn, definition, introspected] of columns) {
         const stored = introspected?.kind === 'decimal' ? normalizeDialectReadValue(dialect, introspected, row[pivotColumn]) : row[pivotColumn]
-        read[pivotColumn] = definition && !isFractionalKeyFor(definition, stored) ? normalizeDialectReadValue(dialect, definition, stored) : stored
+        read[pivotColumn] = stored
+        if (!definition || isFractionalKeyFor(definition, stored)) continue
+        if (typeof stored === 'string' && (readsAsInteger(definition) || definition.kind === 'decimal') && !isDecimalKeyText(stored)) continue
+        read[pivotColumn] = normalizeDialectReadValue(dialect, definition, stored)
       }
       return read
-    })
+    }
   }
 
   private getPivotSelection(relation: PivotRelationDefinition, keys: readonly string[]): readonly string[] {

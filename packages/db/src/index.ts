@@ -412,7 +412,10 @@ export type {
   UpdateQueryPlan,
 } from './query'
 
+import { relationQuery } from './model/ModelRepository'
+
 export const holoRuntimeInternals = Object.freeze({
+  relationQuery,
   createSchemaReader,
   listedTablePath,
   quoteTablePath,

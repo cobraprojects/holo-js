@@ -730,7 +730,7 @@ export class SQLQueryCompiler {
       if (predicate.operator === 'in' && keySelection?.kind === 'column' && keySelection.unknownKeyKind) {
         return this.compileUnknownKindKeyIn(this.compileColumnReference(predicate.column), predicate.subquery, { ...keySelection, unknownKeyKind: keySelection.unknownKeyKind }, bindings)
       }
-      const nested = this.compileSelectSql(predicate.subquery, bindings)
+      const nested = predicate.mutationTargetKey ? this.compileMutationTargets(predicate.subquery, bindings, predicate.mutationTargetKey) : this.compileSelectSql(predicate.subquery, bindings)
       const column = this.compileColumnReference(predicate.column)
       if (predicate.operator === 'in' || predicate.operator === 'not in') {
         return `${column} ${predicate.operator.toUpperCase()} (${nested})`
@@ -789,6 +789,10 @@ export class SQLQueryCompiler {
 
     bindings.push(predicate.value)
     return `${this.compileComparisonSubject(predicate)} ${predicate.operator.toUpperCase()} ${this.compileComparisonPlaceholder(predicate, bindings.length)}`
+  }
+
+  protected compileMutationTargets(plan: SelectQueryPlan, bindings: unknown[], key: string): string {
+    return `SELECT ${this.quoteIdentifier(key)} FROM (${this.compileSelectSql(plan, bindings)}) AS __holo_mutation_targets`
   }
 
   protected compileRelationKeys(predicate: QueryRelationKeysPredicate, bindings: unknown[]): string {
@@ -855,11 +859,16 @@ export class SQLQueryCompiler {
 
   private compileKeyOperand(expression: string, cast?: QueryKeyCast, decimalPlaces?: string): string {
     if (typeof cast === 'object') return this.compileDecimalTextKey(expression, this.createDebugLiteral(cast.places))
+    if (cast === 'exactText') return this.compileExactTextKey(expression)
     if (cast === 'text') return this.compileTextKey(expression)
     if (cast === 'decimalText') return this.compileDecimalTextKey(expression, decimalPlaces)
     if (cast === 'integer') return this.compileIntegerKey(expression)
     if (cast === 'decimal') return this.compileDecimalKey(expression)
     return expression
+  }
+
+  protected compileExactTextKey(expression: string): string {
+    return `CAST(${expression} AS TEXT) COLLATE "C"`
   }
 
   protected compileTextKey(expression: string): string {
@@ -895,7 +904,8 @@ export class SQLQueryCompiler {
   }
 
   protected compileComparisonSubject(predicate: Pick<QueryPredicate, 'column' | 'valueType'>): string {
-    return this.compileColumnReference(predicate.column)
+    const column = this.compileColumnReference(predicate.column)
+    return predicate.valueType === 'exactText' ? this.compileExactTextKey(column) : column
   }
 
   protected compileComparisonPlaceholder(_predicate: QueryPredicate, index: number): string {

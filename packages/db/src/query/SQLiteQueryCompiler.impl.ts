@@ -337,9 +337,13 @@ export class SQLiteQueryCompiler extends SQLQueryCompiler {
     return isDate ? `(date(${wallClock}) || ' 00:00:00.000')` : `strftime('%Y-%m-%d %H:%M:%f', ${wallClock})`
   }
 
+  protected override compileExactTextKey(expression: string): string {
+    return `${expression} COLLATE BINARY`
+  }
+
   protected override compileComparisonSubject(predicate: Pick<QueryPredicate, 'column' | 'valueType'>): string {
     const column = this.compileColumnReference(predicate.column)
-    return predicate.valueType === 'date' ? `date(${this.compileAppWallClock(column)})` : column
+    return predicate.valueType === 'date' ? `date(${this.compileAppWallClock(column)})` : super.compileComparisonSubject(predicate)
   }
 
   protected override compileDatePredicate(

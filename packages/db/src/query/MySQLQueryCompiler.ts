@@ -9,7 +9,7 @@ import type { TableNameFolding } from '../schema/tableIdentityRegistry'
 import { formatWallClockSeconds } from '../applicationTime'
 import { getApplicationTimezone } from '../applicationTimezone'
 import { mysqlTimeZoneName, sameMySQLTimeZone, type DateBucketStorage } from './dateBuckets'
-import type { DeleteQueryPlan, InsertStatementOptions, QueryDateBucketSelection, QueryFullTextPredicate, QueryJsonPredicate, QueryJsonUpdateOperation, QueryLikePredicate, QueryLockMode, QueryPredicate, UpsertQueryPlan } from './ast'
+import type { DeleteQueryPlan, InsertStatementOptions, QueryDateBucketSelection, QueryFullTextPredicate, QueryJsonPredicate, QueryJsonUpdateOperation, QueryLikePredicate, QueryLockMode, QueryPredicate, SelectQueryPlan, UpsertQueryPlan } from './ast'
 
 const MYSQL_DECIMAL_DIGITS = 65
 
@@ -76,6 +76,11 @@ export class MySQLQueryCompiler extends SQLQueryCompiler {
     return `CASE WHEN ${converts} THEN CONVERT_TZ(${column}, ${fromZone}, ${this.createSqlStringLiteral(to)}) END`
   }
 
+  protected override compileMutationTargets(plan: SelectQueryPlan, bindings: unknown[], key: string): string {
+    const materialized = plan.limit === undefined && plan.offset === undefined ? { ...plan, distinct: true, orderBy: [] } : plan
+    return super.compileMutationTargets(materialized, bindings, key)
+  }
+
   protected override compileRelationKeys(predicate: QueryRelationKeysPredicate, bindings: unknown[]): string {
     if (predicate.keyTypeTable) {
       const kind = this.lookupColumn?.(predicate.keyTypeTable, predicate.column.split('.').at(-1)!)
@@ -130,6 +135,10 @@ export class MySQLQueryCompiler extends SQLQueryCompiler {
 
   protected override compileJsonTextExtraction(column: string, path: readonly string[]): string {
     return `JSON_UNQUOTE(JSON_EXTRACT(${column}, ${this.createJsonPathLiteral(path)}))`
+  }
+
+  protected override compileExactTextKey(expression: string): string {
+    return `CAST(CONVERT(${expression} USING utf8mb4) AS BINARY)`
   }
 
   protected override compileTextKey(expression: string): string {

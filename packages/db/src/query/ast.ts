@@ -91,7 +91,7 @@ export function dateBucketSelections(plan: SelectQueryPlan): ReadonlyMap<string,
   return new Map(plan.selections.flatMap(selection => selection.kind === 'date-bucket' ? [[selection.alias, selection] as const] : []))
 }
 
-export type QueryKeyCast = 'text' | 'integer' | 'decimal' | 'decimalText' | { readonly kind: 'decimalText', readonly places: number }
+export type QueryKeyCast = 'exactText' | 'text' | 'integer' | 'decimal' | 'decimalText' | { readonly kind: 'decimalText', readonly places: number }
 
 export type QueryKeyKind = 'integer' | 'decimal' | 'text'
 
@@ -164,7 +164,7 @@ export interface QueryPredicate {
   readonly column: string
   readonly operator: QueryOperator
   readonly value: unknown
-  readonly valueType?: 'json' | 'date'
+  readonly valueType?: 'json' | 'date' | 'exactText'
   readonly dateBucket?: true
 }
 
@@ -259,6 +259,7 @@ export interface QueryExistsPredicate {
 }
 
 export interface QuerySubqueryPredicate {
+  readonly mutationTargetKey?: string
   readonly kind: 'subquery'
   readonly boolean?: 'and' | 'or'
   readonly column: string
@@ -341,6 +342,8 @@ export type QueryOrderBy
   }
 
 export interface SelectQueryPlan {
+  readonly ownerPrimaryKey?: string
+  readonly fixedOwnerScope?: boolean
   readonly kind: 'select'
   readonly source: QuerySource
   readonly distinct: boolean
@@ -635,10 +638,21 @@ export function withPredicate(
   plan: SelectQueryPlan,
   predicate: QueryPredicateNode,
 ): SelectQueryPlan {
+  if (plan.fixedOwnerScope) {
+    const group = plan.predicates[1]
+    const filters = group?.kind === 'group' ? group.predicates : []
+    return withOwnerFilters(plan, [...filters, Object.freeze(predicate)])
+  }
   return Object.freeze({
     ...plan,
     predicates: Object.freeze([...plan.predicates, Object.freeze(predicate)]),
   })
+}
+
+export function withOwnerFilters(plan: SelectQueryPlan, filters: readonly QueryPredicateNode[]): SelectQueryPlan {
+  const fixed = plan.predicates.slice(0, 1)
+  const group: QueryPredicateNode = Object.freeze({ kind: 'group', predicates: Object.freeze([...filters]) })
+  return Object.freeze({ ...plan, fixedOwnerScope: true, predicates: Object.freeze(filters.length ? [...fixed, group] : fixed) })
 }
 
 export function withJoin(
@@ -665,6 +679,10 @@ export function withoutPredicates(
   plan: SelectQueryPlan,
   matcher: (predicate: QueryPredicateNode) => boolean,
 ): SelectQueryPlan {
+  if (plan.fixedOwnerScope) {
+    const group = plan.predicates[1]
+    return withOwnerFilters(plan, group?.kind === 'group' ? group.predicates.filter(predicate => !matcher(predicate)) : [])
+  }
   return Object.freeze({
     ...plan,
     predicates: Object.freeze(plan.predicates.filter(predicate => !matcher(predicate))),
