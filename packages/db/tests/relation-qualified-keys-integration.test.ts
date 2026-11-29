@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { describe, expect, it, onTestFinished } from 'vitest'
-import { DB, belongsTo, belongsToMany, column, defineGeneratedTable, defineModel, hasMany, hasManyThrough, hasOne, hasOneThrough, latestMorphOne, latestOfMany, morphMany, morphOne, morphTo, morphToMany, morphedByMany, resetDB, resetMorphRegistry, type ModelDefinitionLike } from '../src'
+import { describe, expect, expectTypeOf, it, onTestFinished } from 'vitest'
+import { DB, belongsTo, belongsToMany, column, defineGeneratedTable, defineModel, hasMany, hasManyThrough, hasOne, hasOneThrough, holoRuntimeInternals, latestMorphOne, latestOfMany, morphMany, morphOne, morphTo, morphToMany, morphedByMany, resetDB, resetMorphRegistry, type ModelDefinitionLike } from '../src'
 import { integrationDrivers, openDatabase } from './support/database'
 
 const drivers = integrationDrivers(['sqlite', 'postgres', 'mysql'])
@@ -22,8 +22,8 @@ function idOf(row: unknown): unknown {
   return row === null ? null : (row as Row).id
 }
 
-async function openLibrary(driver: typeof drivers[number]) {
-  const { schema } = await openDatabase(driver)
+async function openLibrary(driver: typeof drivers[number], statements: string[] = []) {
+  const { schema } = await openDatabase(driver, { security: { debugSqlInLogs: true }, logger: { onQueryStart: entry => { statements.push(entry.sql) } } })
   onTestFinished(() => {
     resetMorphRegistry()
     resetDB()
@@ -136,6 +136,7 @@ async function openLibrary(driver: typeof drivers[number]) {
   const Author = defineModel(authors, {
     timestamps: false,
     relations: {
+      tiedPost: latestOfMany(() => Post, 'author_id', 'id', 'author_id'),
       topPost: hasOne(() => Post, q(names.posts, 'author_id'), q(names.authors, 'id')),
       posts: hasMany(() => Post, q(names.posts, 'author_id'), q(names.authors, 'id')),
       latestPost: latestOfMany(() => Post, q(names.posts, 'author_id'), q(names.authors, 'id'), q(names.posts, 'id')),
@@ -150,6 +151,51 @@ async function openLibrary(driver: typeof drivers[number]) {
 }
 
 describe.each(drivers)('relations with table-qualified keys on %s', (driver) => {
+  it('composes owner relationship reads before executing a sorted page and count', async () => {
+    const statements: string[] = []
+    const { Author, Post, Tag, names } = await openLibrary(driver, statements)
+    const author = await Author.findOrFail(1)
+    const post = await Post.findOrFail(10)
+    const tag = await Tag.findOrFail(100)
+    const { relationQuery } = holoRuntimeInternals
+    statements.length = 0
+    const posts = (await relationQuery(author, 'posts')).orderBy('title', 'desc').orWhere('id', 20)
+    expect(statements).toEqual([])
+    const page = await posts.paginate(1)
+    expect(page.data.map(row => row.id)).toEqual([])
+    const related = await relationQuery(author, 'posts')
+    const sorted = await related.orderBy('title', 'desc').paginate(1)
+    expectTypeOf(sorted.data[0]!.title).toEqualTypeOf<string>()
+    expect(sorted.data.map(row => row.id)).toEqual([11])
+    expect(sorted.meta.total).toBe(2)
+    const ranked = await related.withCount('comments').reorder('comments_count', 'desc').paginate(1)
+    expect(ranked.data.map(row => row.id)).toEqual([10])
+    expect(ranked.meta.total).toBe(2)
+    const grouped = await related.join(names.reviews, `${names.posts}.id`, '=', `${names.reviews}.post_id`)
+      .select('author_id').groupBy('author_id').orderBy('author_id').paginate(1)
+    expect(grouped.data.map(row => row.author_id)).toEqual([1])
+    expect(grouped.meta.total).toBe(1)
+    expect(await (await relationQuery(author, 'reviews')).orderBy('id').pluck('id')).toEqual([5000, 5001])
+    expect(await (await relationQuery(author, 'firstReview')).count()).toBe(2)
+    expect(await (await relationQuery(author, 'topPost')).first()).toBeDefined()
+    expect(await (await relationQuery(author, 'tiedPost')).reorder('id').pluck('id')).toEqual([11])
+    expect(await (await relationQuery(author, 'latestPost')).where('id', 10).count()).toBe(0)
+    expect(await (await relationQuery(post, 'author')).count()).toBe(1)
+    expect(await (await relationQuery(post, 'firstComment')).count()).toBe(2)
+    expect(await (await relationQuery(post, 'comments')).count()).toBe(2)
+    expect(await (await relationQuery(post, 'latestComment')).pluck('id')).toEqual([1001])
+    await DB.table(names.taggables).insert({ tag_id: 100, taggable_type: 'other', taggable_id: 10 })
+    expect(await (await relationQuery(tag, 'taggedPosts')).pluck('id')).toEqual([10])
+    expect(await (await relationQuery(post, 'morphTags')).count()).toBe(2)
+    await DB.table(names.postTag).insert({ post_id: 10, tag_id: 100 })
+    const tags = (await relationQuery(post, 'tags')).reorder('label')
+    statements.length = 0
+    const duplicates = await tags.paginate(5)
+    expect(duplicates.meta.total).toBe(2)
+    expect(duplicates.data.map(row => row.toJSON())).toEqual(Array(2).fill({ id: 100, label: 'math', pivot: { post_id: 10, tag_id: 100 } }))
+    expect(statements.filter(sql => /^select /i.test(sql) && sql.includes(names.postTag))).toHaveLength(2)
+  })
+
   it('eager loads hasOne, hasMany, latestOfMany, belongsTo and belongsToMany', async () => {
     const { Author, Post } = await openLibrary(driver)
 

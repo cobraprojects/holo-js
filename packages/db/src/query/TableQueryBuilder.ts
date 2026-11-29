@@ -91,6 +91,7 @@ import {
   withOffset,
   withOrderBy,
   withPredicate,
+  withOwnerFilters,
   withUnion,
   replaceOrderBy,
   withSelections,
@@ -197,6 +198,8 @@ let keyColumnJoin: (query: AnyTableQuery, table: TableReference | TableQueryBuil
 let sourceAliasing: (query: AnyTableQuery, alias: string) => AnyTableQuery
 let sourceRequalifying: (query: AnyTableQuery, previousAlias?: string) => AnyTableQuery
 let connectionNameFolding: (query: AnyTableQuery) => ((name: string) => string) | undefined
+
+export let scopeOwnerWrites: <TTable extends TableDefinition>(query: TableQueryBuilder<TTable, Record<string, unknown>>, primaryKey: string, filters?: readonly QueryPredicateNode[]) => TableQueryBuilder<TTable, Record<string, unknown>>
 
 export function aliasTableSource<TQuery extends TableQueryBuilder<TableReference, Record<string, unknown>, Record<string, unknown>>>(query: TQuery, alias: string): TQuery {
   if (!/^[A-Z_]\w*$/i.test(alias)) throw new CompilerError(`Table alias "${alias}" must be a plain identifier.`)
@@ -398,7 +401,25 @@ export class TableQueryBuilder<
     })
   }
 
-  private async prepareMutation(): Promise<void> {
+  private scopedMutationTargets(): TableQueryBuilder<TTableOrName, TSelectedRow, TAvailableColumns> | undefined {
+    const key = this.plan.ownerPrimaryKey
+    if (!key) return undefined
+    const column = `${this.source.alias ?? this.source.tableName}.${key}`
+    if ((this.plan.groupBy.length || this.plan.having.length || this.plan.selections.some(selection => selection.kind === 'aggregate')) && !this.plan.groupBy.some(group => resolveSourceColumnName(this.source, group) === key)) {
+      throw new SecurityError('Grouped relationship writes must group by the related primary key.')
+    }
+    const outputs = new Set(this.plan.selections.map(selectionOutputName))
+    let alias = '__holo_mutation_key'
+    while (outputs.has(alias)) alias += '_'
+    const selected = this.plan.selections.filter(selection => selection.kind !== 'column' || selection.alias)
+    const targets = appendSelections({ ...this.plan, selections: selected }, [`${column} as ${alias}`])
+    return this.clone(withPredicate(createSelectQueryPlan(this.source), {
+      kind: 'subquery', column, operator: 'in', subquery: targets, mutationTargetKey: alias,
+    }))
+  }
+
+  private async prepareMutation(scoped = false): Promise<void> {
+    if (this.plan.ownerPrimaryKey && !scoped) throw new SecurityError('This operation cannot be scoped to a relationship owner.')
     await this.bindGeneratedTable()
     if (!currentRootTransaction(this.connection)?.schemaChanged && (getDatabaseQueryCacheBridge() || hasDatabaseDependencyInvalidationListeners() || hasDatabaseDependencyInvalidationPublisher())) {
       await resolveTableIdentity(this.connection, this.ownSource.tableName)
@@ -422,10 +443,12 @@ export class TableQueryBuilder<
   }
 
   withPredicates(predicates: readonly QueryPredicateNode[]): TableQueryBuilder<TTableOrName, TSelectedRow, TAvailableColumns> {
-    return this.clone({ ...this.plan, predicates: copyTopLevelPredicates(predicates) })
+    const copied = copyTopLevelPredicates(predicates)
+    return this.clone(this.plan.fixedOwnerScope ? withOwnerFilters(this.plan, copied) : { ...this.plan, predicates: copied })
   }
 
   from(table: string): TableQueryBuilder<string, TSelectedRow> {
+    if (this.plan.ownerPrimaryKey) throw new SecurityError('Changing the relationship source would discard its owner constraint.')
     const source = createTableSource(table)
     return new TableQueryBuilder(
       table,
@@ -1724,6 +1747,7 @@ export class TableQueryBuilder<
   union(
     query: TableQueryBuilder<TableDefinition, Record<string, unknown>>,
   ): TableQueryBuilder<TTableOrName, TSelectedRow, TAvailableColumns> {
+    if (this.plan.ownerPrimaryKey) throw new SecurityError('Changing the relationship source would discard its owner constraint.')
     return this.clone(withUnion(this.plan, {
       all: false,
       query: query.getPlan(),
@@ -1733,6 +1757,7 @@ export class TableQueryBuilder<
   unionAll(
     query: TableQueryBuilder<TableDefinition, Record<string, unknown>>,
   ): TableQueryBuilder<TTableOrName, TSelectedRow, TAvailableColumns> {
+    if (this.plan.ownerPrimaryKey) throw new SecurityError('Changing the relationship source would discard its owner constraint.')
     return this.clone(withUnion(this.plan, {
       all: true,
       query: query.getPlan(),
@@ -2428,7 +2453,7 @@ export class TableQueryBuilder<
         const grouped = plan.predicates.some(predicate => predicate.boolean === 'or')
           ? withPredicate(withoutPredicates(plan, () => true), { kind: 'group', predicates: plan.predicates })
           : plan
-        plan = withPredicate(grouped, cursorPredicate(normalizedCursor, cursorOrders.map(order => dateBuckets.has(order.column) ? { ...order, dateBucket: true as const } : { ...order, column: selectedColumnSource(plan, order.column) }), nullsLow))
+        plan = withPredicate({ ...grouped, fixedOwnerScope: false }, cursorPredicate(normalizedCursor, cursorOrders.map(order => dateBuckets.has(order.column) ? { ...order, dateBucket: true as const } : { ...order, column: selectedColumnSource(plan, order.column) }), nullsLow))
       }
       if (previous) plan = replaceOrderBy(plan, pageOrders(cursorOrders))
       const pageQuery = orderedQuery.clone(plan)
@@ -2762,6 +2787,11 @@ export class TableQueryBuilder<
   }
 
   static {
+    scopeOwnerWrites = (query, primaryKey, filters) => {
+      const plan = { ...query.plan, ownerPrimaryKey: primaryKey }
+      if (!filters || !plan.predicates.length) return query.clone(plan)
+      return query.clone(withOwnerFilters({ ...plan, predicates: [{ kind: 'group', predicates: plan.predicates }] }, filters))
+    }
     keyedInsert = (query, values, keyColumn) => query.insertGetKey(values, keyColumn)
     sourceAliasing = (query, alias) => query.clone(withSource(query.plan, Object.freeze({ ...query.source, alias })))
     connectionNameFolding = (query) => {
@@ -2940,7 +2970,9 @@ export class TableQueryBuilder<
 
   async update(values: Readonly<Record<string, unknown>>): Promise<DriverExecutionResult> {
     assertQueryTablePath(this.source.tableName)
-    await this.prepareMutation()
+    const targets = this.scopedMutationTargets()
+    if (targets) return targets.update(values)
+    await this.prepareMutation(true)
     const normalizedValues = this.normalizeUpdateValues(values)
     const hasInvalidationListeners = hasDatabaseDependencyInvalidationListeners()
     const writesDecimal = this.writesDecimalColumn(Object.keys(normalizedValues))
@@ -2988,7 +3020,9 @@ export class TableQueryBuilder<
   }
 
   async delete(): Promise<DriverExecutionResult> {
-    await this.prepareMutation()
+    const targets = this.scopedMutationTargets()
+    if (targets) return targets.delete()
+    await this.prepareMutation(true)
     await assertDateBucketTimeZonesConvertible(this.connection, createDeleteQueryPlan(this.source, this.plan.predicates))
     const result = await this.connection.executeCompiled(this.getCompiler().compile(
       createDeleteQueryPlan(this.source, this.plan.predicates),
@@ -3355,7 +3389,9 @@ export class TableQueryBuilder<
     requestedAmounts: Readonly<Record<string, number>>,
     extraValues: Readonly<Record<string, unknown>>,
   ): Promise<DriverExecutionResult> {
-    await this.prepareMutation()
+    const targets = this.scopedMutationTargets()
+    if (targets) return targets.adjustNumericColumns(requestedAmounts, extraValues)
+    await this.prepareMutation(true)
     const amounts = this.resolveSourceColumnKeys(requestedAmounts, 'increment/decrement')
     const columns = Object.keys(amounts)
     const uncachedSelection = new TableQueryBuilder<TTableOrName, Record<string, unknown>>(

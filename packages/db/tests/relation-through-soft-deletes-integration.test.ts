@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { DB, column, defineGeneratedTable, defineModel, hasManyThrough, hasOneThrough, resetDB, type Entity, type TableDefinition } from '../src'
+import { DB, column, defineGeneratedTable, defineModel, hasManyThrough, hasOneThrough, holoRuntimeInternals, resetDB, type Entity, type TableDefinition } from '../src'
 import { integrationDrivers, openDatabase } from './support/database'
 
 function ids(entities: readonly { get(column: never): unknown }[]): number[] {
@@ -70,6 +70,16 @@ async function openThroughFixtures(driver: 'sqlite' | 'postgres' | 'mysql', scop
 }
 
 describe.each(integrationDrivers(['sqlite', 'postgres', 'mysql'] as const))('through relation filters and soft deletes on %s', (driver) => {
+  it('applies owner keys, through scopes and related soft deletes to a relationship query', async () => {
+    const { Team } = await openThroughFixtures(driver, 'aliased', true)
+    const deleted = await holoRuntimeInternals.relationQuery(await Team.findOrFail(2), 'notes')
+    const softDeletedNotes = await holoRuntimeInternals.relationQuery(await Team.findOrFail(3), 'notes')
+    expect(await deleted.count()).toBe(0)
+    expect(await softDeletedNotes.count()).toBe(0)
+    expect(await softDeletedNotes.withTrashed().pluck('id')).toEqual([300])
+    expect(() => deleted.withoutGlobalScopes()).toThrow(/relationship/)
+  })
+
   it.each(['notes', 'firstNote'] as const)('skips through rows the through model soft deletes in %s filters, as eager loading does', async (name) => {
     const { Team } = await openThroughFixtures(driver)
     const loaded = await Team.with(name).orderBy('id').get() as unknown as Entity<TableDefinition>[]

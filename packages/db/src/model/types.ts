@@ -738,6 +738,10 @@ type RelatedEntityTable<TRelation extends RelationDefinition>
     ? ModelEntityTable<TReference>
     : TableDefinition
 
+export type OwnerRelationQuery<TRelation extends RelationDefinition> = ModelQueryBuilder<
+  RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>, LoadedPivotOfRelation<TRelation>, RelatedScopesOfRelation<TRelation>
+>
+
 type ResolveRelationEntity<TRelation extends RelationDefinition>
   = TRelation extends { readonly pivotAccessor: string }
     ? Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>> & LoadedPivotOfRelation<TRelation>
