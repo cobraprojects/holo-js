@@ -24,7 +24,15 @@ export function minAction(definition: FieldDefinition, value: number, message?: 
   }
 
   if (definition.kind === 'file') {
-    return v.check((input: unknown) => isWebFileLike(input) && typeof input.size === 'number' && input.size >= value, fallback)
+    const fileMinimum = v.check((input: unknown) => isWebFileLike(input) && typeof input.size === 'number' && input.size >= value, fallback)
+    const minimum = v.minValue(value, message ?? defaultMinMessage('number', value))
+    return {
+      ...fileMinimum,
+      '~run'(dataset, config) {
+        if (isWebFileLike(dataset.value)) return fileMinimum['~run'](dataset, config)
+        return minimum['~run'](dataset as Parameters<typeof minimum['~run']>[0], config)
+      },
+    } satisfies v.GenericValidation
   }
 
   if (definition.kind === 'string' && !definition.sensitive) {

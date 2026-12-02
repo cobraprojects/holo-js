@@ -1009,6 +1009,39 @@ describe('@holo-js/validation contracts', () => {
     if (!failure.valid) expect(failure.errors.get('file')).toEqual(['The selected file must be at least 9 bytes.'])
   })
 
+  it('checks numeric minimums after transforming uploaded files', async () => {
+    const file = new File(['12345678'], 'sample.txt', { type: 'text/plain' })
+
+    for (const minimum of [4, 8]) {
+      const contract = schema({ file: field.file().transform(file => file.size).min(minimum) })
+      await expect(safeParse({ file }, contract)).resolves.toMatchObject({ valid: true, data: { file: 8 } })
+    }
+
+    const contract = schema({ file: field.file().transform(file => file.size).min(9) })
+    await expect(safeParse({ file }, contract)).resolves.toMatchObject({ valid: false })
+  })
+
+  it('checks minimums after transforming uploaded files into dates', async () => {
+    const file = new File(['sample'], 'sample.txt', { lastModified: 2000 })
+
+    for (const minimum of [1000, 2000]) {
+      const contract = schema({ file: field.file().transform(file => new Date(file.lastModified ?? 0)).min(minimum) })
+      await expect(safeParse({ file }, contract)).resolves.toMatchObject({ valid: true, data: { file: new Date(2000) } })
+    }
+
+    const contract = schema({ file: field.file().transform(file => new Date(file.lastModified ?? 0)).min(3000) })
+    const result = await safeParse({ file }, contract)
+    expect(result.valid).toBe(false)
+    if (!result.valid) expect(result.errors.get('file')).toEqual(['This field must be 3000 or greater.'])
+  })
+
+  it('runs custom rules after checking transformed file minimums', async () => {
+    const file = new File(['12345678'], 'sample.txt', { type: 'text/plain' })
+    const contract = schema({ file: field.file().transform(file => file.size).min(2).custom(size => size === 8) })
+
+    await expect(safeParse({ file }, contract)).resolves.toMatchObject({ valid: true, data: { file: 8 } })
+  })
+
   it('uses friendly default max validation messages', async () => {
     const maxSchema = schema({
       title: field.string().required().max(5),
