@@ -29,7 +29,7 @@ export function minAction(definition: FieldDefinition, value: number, message?: 
     return {
       ...fileMinimum,
       '~run'(dataset, config) {
-        if (isWebFileLike(dataset.value)) return fileMinimum['~run'](dataset, config)
+        if (isWebFileLike(dataset.value) && typeof dataset.value.size === 'number') return fileMinimum['~run'](dataset, config)
         return minimum['~run'](dataset as Parameters<typeof minimum['~run']>[0], config)
       },
     } satisfies v.GenericValidation

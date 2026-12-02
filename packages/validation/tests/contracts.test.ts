@@ -1035,6 +1035,15 @@ describe('@holo-js/validation contracts', () => {
     if (!result.valid) expect(result.errors.get('file')).toEqual(['This field must be 3000 or greater.'])
   })
 
+  it('checks minimums for transformed dates with a name property', async () => {
+    const file = new File(['sample'], 'sample.txt', { lastModified: 2000 })
+    const contract = schema({
+      file: field.file().transform(file => Object.assign(new Date(file.lastModified ?? 0), { name: file.name })).min(1000),
+    })
+
+    await expect(safeParse({ file }, contract)).resolves.toMatchObject({ valid: true, data: { file: new Date(2000) } })
+  })
+
   it('runs custom rules after checking transformed file minimums', async () => {
     const file = new File(['12345678'], 'sample.txt', { type: 'text/plain' })
     const contract = schema({ file: field.file().transform(file => file.size).min(2).custom(size => size === 8) })
