@@ -1046,9 +1046,11 @@ describe('@holo-js/validation contracts', () => {
 
   it('runs custom rules after checking transformed file minimums', async () => {
     const file = new File(['12345678'], 'sample.txt', { type: 'text/plain' })
-    const contract = schema({ file: field.file().transform(file => file.size).min(2).custom(size => size === 8) })
+    const contract = schema({ file: field.file().transform(file => file.size).min(2).custom(size => size !== 8 || 'This file size is excluded.') })
 
-    await expect(safeParse({ file }, contract)).resolves.toMatchObject({ valid: true, data: { file: 8 } })
+    const result = await safeParse({ file }, contract)
+    expect(result.valid).toBe(false)
+    if (!result.valid) expect(result.errors.get('file')).toEqual(['This file size is excluded.'])
   })
 
   it('uses friendly default max validation messages', async () => {
