@@ -995,6 +995,20 @@ describe('@holo-js/validation contracts', () => {
     }
   })
 
+  it('compares the minimum file size in bytes and preserves the uploaded file', async () => {
+    const file = new File(['12345678'], 'sample.txt', { type: 'text/plain' })
+
+    for (const minimum of [4, 8]) {
+      const result = await safeParse({ file }, schema({ file: field.file().min(minimum) }))
+      expect(result.valid).toBe(true)
+      if (result.valid) expect(result.data.file).toBe(file)
+    }
+
+    const failure = await safeParse({ file }, schema({ file: field.file().min(9) }))
+    expect(failure.valid).toBe(false)
+    if (!failure.valid) expect(failure.errors.get('file')).toEqual(['The selected file must be at least 9 bytes.'])
+  })
+
   it('uses friendly default max validation messages', async () => {
     const maxSchema = schema({
       title: field.string().required().max(5),
