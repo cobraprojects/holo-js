@@ -23,6 +23,18 @@ export function minAction(definition: FieldDefinition, value: number, message?: 
     return v.check((input: unknown) => unionSize(input, !definition.sensitive) >= value, fallback)
   }
 
+  if (definition.kind === 'file') {
+    const fileMinimum = v.check((input: unknown) => isWebFileLike(input) && typeof input.size === 'number' && input.size >= value, fallback)
+    const minimum = v.minValue(value, message ?? defaultMinMessage('number', value))
+    return {
+      ...fileMinimum,
+      '~run'(dataset, config) {
+        if (isWebFileLike(dataset.value) && typeof dataset.value.size === 'number') return fileMinimum['~run'](dataset, config)
+        return minimum['~run'](dataset as Parameters<typeof minimum['~run']>[0], config)
+      },
+    } satisfies v.GenericValidation
+  }
+
   if (definition.kind === 'string' && !definition.sensitive) {
     return v.check((input: unknown) => typeof input === 'string' && input.trim().length >= value, fallback)
   }
@@ -82,6 +94,10 @@ function defaultMaxMessage(kind: FieldKind, value: number): string {
 }
 
 function defaultMinMessage(kind: FieldKind, value: number): string {
+  if (kind === 'file') {
+    return `The selected file must be at least ${value} ${pluralize(value, 'byte', 'bytes')}.`
+  }
+
   if (kind === 'string') {
     return `This field must be at least ${value} ${pluralize(value, 'character', 'characters')}.`
   }
