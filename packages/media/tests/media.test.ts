@@ -16,6 +16,7 @@ import {
 } from '@holo-js/storage/runtime'
 import {
   belongsTo,
+  hasOne,
   column,
   createConnectionManager,
   createDatabase,
@@ -570,6 +571,29 @@ describe('@holo-js/media', () => {
     await expect(runtimePost.regenerateMedia()).resolves.toBeUndefined()
     await expect(runtimePost.addMedia(Buffer.from('x')).toMediaCollection()).rejects.toThrow('is not configured for media')
     await expect(runtimePost.addMediaFromUrl('https://example.test/image.jpg').toMediaCollection()).rejects.toThrow('is not configured for media')
+  })
+
+  it('uses media methods on a child loaded through a plain model', async () => {
+    const Post = defineMediaModel(defineModel(postsTable, { fillable: ['title'] }), {
+      collections: [collection('images').disk('public')],
+    })
+    const Owner = defineModel(postsTable, {
+      relations: { profile: hasOne(() => Post, 'id') },
+    })
+    const post = await Post.create({ title: 'Related media' })
+    const owner = await Owner.findOrFail(post.id)
+    const { profile } = await owner.load('profile')
+    expect(profile).not.toBeNull()
+    if (!profile) throw new Error('Expected related profile')
+
+    const media = await expectMediaAdded(profile.addMedia({
+      contents: pngPixel,
+      fileName: 'avatar.png',
+    }).toMediaCollection('images'))
+    expect((await profile.getMedia('images')).map(item => item.record.id)).toEqual([media.record.id])
+    const eager = await Owner.with('profile').findOrFail(post.id)
+    expect((await eager.profile?.getMedia('images'))?.map(item => item.record.id)).toEqual([media.record.id])
+    expect(await Storage.disk('public').getBytes(media.record.path)).toEqual(pngPixel)
   })
 
   it('preserves media model method contracts and wraps static entity-producing results', () => {

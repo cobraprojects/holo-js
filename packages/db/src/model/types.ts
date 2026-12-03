@@ -742,17 +742,28 @@ export type OwnerRelationQuery<TRelation extends RelationDefinition> = ModelQuer
   RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>, LoadedPivotOfRelation<TRelation>, RelatedScopesOfRelation<TRelation>
 >
 
+type WithRelatedEntityExtensions<TRelation extends RelationDefinition, TEntity>
+  = TRelation extends { readonly related: () => { hydrate(row: never): infer THydrated } }
+    ? Exclude<keyof Awaited<THydrated>, keyof Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>>> extends infer TKey
+      ? [TKey] extends [never]
+        ? TEntity
+        : TEntity & Pick<Awaited<THydrated>, Extract<TKey, keyof Awaited<THydrated>>>
+      : TEntity
+    : TEntity
+
 type ResolveRelationEntity<TRelation extends RelationDefinition>
-  = TRelation extends { readonly pivotAccessor: string }
-    ? Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>> & LoadedPivotOfRelation<TRelation>
-    : Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>>
+  = WithRelatedEntityExtensions<TRelation,
+    TRelation extends { readonly pivotAccessor: string }
+      ? Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>> & LoadedPivotOfRelation<TRelation>
+      : Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>>
+  >
 
 type ResolveNestedRelationEntity<TRelation extends RelationDefinition, TLoaded>
-  = EntityWithLoaded<
+  = WithRelatedEntityExtensions<TRelation, EntityWithLoaded<
     RelatedEntityTable<TRelation>,
     RelatedRelationsOfRelation<TRelation>,
     TLoaded & LoadedPivotOfRelation<TRelation>
-  >
+  >>
 
 /**
  * Wraps a base entity type in the correct cardinality for a relation:
