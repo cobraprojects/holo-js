@@ -1,7 +1,7 @@
 import { createSQLiteAdapter } from '@holo-js/db-sqlite'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
-  column, configureDB, createConnectionManager, createDatabase, createDialect, resetDB,
+  ModelNotFoundException, column, configureDB, createConnectionManager, createDatabase, createDialect, resetDB,
 } from '../src'
 import { defineModelFromTable, defineTable } from './support/internal'
 import { createTestTable } from './support/schema'
@@ -194,7 +194,7 @@ describe('model query mutations apply updated_at like Laravel', () => {
     })
 
     const account = await Account.withoutGlobalScopes().withTrashed().findOrFail(1)
-    await account.restore()
+    await expect(account.restore()).rejects.toBeInstanceOf(ModelNotFoundException)
     expect((await db.table(accounts).where('id', 1).first())?.deleted_at).not.toBeNull()
   })
 
@@ -221,13 +221,13 @@ describe('model query mutations apply updated_at like Laravel', () => {
 
     const foreign = await Account.withoutGlobalScopes().findOrFail(2)
     foreign.set('status', 'hacked')
-    await foreign.save()
+    await expect(foreign.save()).rejects.toBeInstanceOf(ModelNotFoundException)
     expect((await db.table(accounts).where('id', 2).first())?.status).toBe('pending')
-    await foreign.delete()
+    await expect(foreign.delete()).rejects.toBeInstanceOf(ModelNotFoundException)
     expect((await db.table(accounts).where('id', 2).first())?.deleted_at).toBeNull()
 
     const foreignTrashed = await Account.withoutGlobalScopes().withTrashed().findOrFail(3)
-    await foreignTrashed.forceDelete()
+    await expect(foreignTrashed.forceDelete()).rejects.toBeInstanceOf(ModelNotFoundException)
     expect(await db.table(accounts).where('id', 3).count()).toBe(1)
 
     const own = await Account.withTrashed().findOrFail(1)
@@ -256,7 +256,7 @@ describe('model query mutations apply updated_at like Laravel', () => {
       globalScopes: { tenant: query => query.where('tenant_id', 1) },
     })
 
-    await (await Account.withoutGlobalScopes().findOrFail(2)).delete()
+    await expect((await Account.withoutGlobalScopes().findOrFail(2)).delete()).rejects.toBeInstanceOf(ModelNotFoundException)
     expect(await db.table(accounts).count()).toBe(2)
   })
 

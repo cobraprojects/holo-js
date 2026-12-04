@@ -1451,7 +1451,7 @@ export class ModelRepository<
         return this.finishUnchangedSave(entity)
       }
 
-      await this.writeQuery().where(primaryKey, id).getTableQueryBuilder().update(dirty)
+      await this.updateEntityRow(this.writeQuery().where(primaryKey, id).getTableQueryBuilder(), dirty)
       marks.sqlCompleted()
       this.applyStoredValues(entity, dirty, written, marks)
       await this.dispatchEvent('updated', entity)
@@ -1460,6 +1460,20 @@ export class ModelRepository<
       entity.finishSave()
       return entity
     })
+  }
+
+  private async updateEntityRow(query: TableQueryBuilder<TTable, Record<string, unknown>>, values: Readonly<Record<string, unknown>>): Promise<void> {
+    const result = await query.update(values)
+    if (result.affectedRows !== 0) return
+    let matching = query
+    for (const [column, value] of Object.entries(values)) {
+      matching = matching.where(column as Parameters<typeof query.where>[0], value)
+    }
+    if (!await matching.exists()) throw new ModelNotFoundException(this.definition.name)
+  }
+
+  private assertEntityWriteMatched(affectedRows: number | undefined): void {
+    if (affectedRows === 0) throw new ModelNotFoundException(this.definition.name)
   }
 
   private writeQuery(): ModelQueryBuilder<TTable, RelationMap, unknown, TScopes> {
@@ -1535,12 +1549,13 @@ export class ModelRepository<
       if (deletedAtColumn) {
         const deletedAt = this.valueTransformer.freshTimestamp()
         const written = this.softDeleteWrite(deletedAtColumn, deletedAt)
-        await this.query().withTrashed().getTableQueryBuilder().where(primaryKey as never, id).update(written)
+        await this.updateEntityRow(this.writeQuery().where(primaryKey, id).getTableQueryBuilder(), written)
         entity.forceFill(this.normalizeFromStorage(written as Partial<ModelRecord<TTable>>))
         entity.syncOriginalAttributes(Object.keys(written))
         await this.dispatchEvent('trashed', entity)
       } else {
-        await this.query().where(primaryKey, id).delete()
+        const result = await this.writeQuery().where(primaryKey, id).getTableQueryBuilder().delete()
+        this.assertEntityWriteMatched(result.affectedRows)
       }
 
       await this.dispatchEvent('deleted', entity)
@@ -1577,7 +1592,7 @@ export class ModelRepository<
       const dirty = this.sanitizeStoredValues(written, 'update')
       const wrote = Object.keys(dirty).length > 0
       if (wrote) {
-        await this.query().withTrashed().getTableQueryBuilder().where(primaryKey as never, id).update(dirty)
+        await this.updateEntityRow(this.writeQuery().where(primaryKey, id).getTableQueryBuilder(), dirty)
         marks.sqlCompleted()
       }
 
@@ -1603,7 +1618,8 @@ export class ModelRepository<
 
       await this.dispatchCancelableEvent('deleting', entity)
       await this.dispatchCancelableEvent('forceDeleting', entity)
-      await this.query().withTrashed().getTableQueryBuilder().where(primaryKey as never, id).delete()
+      const result = await this.writeQuery().where(primaryKey, id).getTableQueryBuilder().delete()
+      this.assertEntityWriteMatched(result.affectedRows)
       await this.dispatchEvent('forceDeleted', entity)
       await this.dispatchEvent('deleted', entity)
       await this.touchOwners(entity)

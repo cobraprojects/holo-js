@@ -1,6 +1,6 @@
 import { createSQLiteAdapter } from '@holo-js/db-sqlite'
 import { beforeEach, expect, it, onTestFinished } from 'vitest'
-import { belongsTo, column, configureDB, createConnectionManager, createDatabase, createDialect, defineGeneratedTable, defineModel, hasOne, morphOne, resetDB } from '../src'
+import { ModelNotFoundException, belongsTo, column, configureDB, createConnectionManager, createDatabase, createDialect, defineGeneratedTable, defineModel, hasOne, morphOne, resetDB } from '../src'
 import { createTestTable } from './support/schema'
 
 beforeEach(() => resetDB())
@@ -136,6 +136,6 @@ it('retains the supplied model tenant scope on relationship updates', async () =
   allowed.set('name', 'Updated')
   blocked.set('name', 'Forbidden')
   await owner.saveRelated('profile', allowed)
-  await owner.saveRelated('profile', blocked)
+  await expect(owner.saveRelated('profile', blocked)).rejects.toBeInstanceOf(ModelNotFoundException)
   expect(await db.table(profiles).orderBy('id').pluck('name')).toEqual(['Updated', 'Blocked'])
 })
