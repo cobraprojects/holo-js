@@ -3812,11 +3812,12 @@ export class ModelRepository<
     if (
       expected.definition.table.tableName !== actual.definition.table.tableName
       || expected.definition.name !== actual.definition.name
+      || expected.getConnection().getContextId() !== actual.getConnection().getContextId()
     ) {
       throw new SecurityError(`Relation "${relationName}" on model "${this.definition.name}" expects related model "${expected.definition.name}".`)
     }
 
-    return expected
+    return ModelRepository.from(actual.definition, expected.getConnection())
   }
 
   private syncRelationAfterPersistence(
