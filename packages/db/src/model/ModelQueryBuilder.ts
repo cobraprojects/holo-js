@@ -149,6 +149,7 @@ class ModelQueryBuilderBase<
   TJoinedTables extends string = never,
 > {
   readonly #ownerRelation?: OwnerRelationProjection
+  #globalScopeNames?: ReadonlySet<string>
   #rebuildWithoutScopes?: (names: ReadonlySet<string>) => ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
 
   constructor(
@@ -564,17 +565,18 @@ class ModelQueryBuilderBase<
   }
 
   withoutGlobalScope(name: string): ModelQueryBuilder<TTable, TRelations, unknown, TScopes> {
-    if (this.#ownerRelation) return this.#removeOwnerGlobalScopes([name])
-    return this.repository.queryWithoutGlobalScope(name) as ModelQueryBuilder<TTable, TRelations, unknown, TScopes>
+    return this.#removeGlobalScopes([name])
   }
 
   withoutGlobalScopes(names?: readonly string[]): ModelQueryBuilder<TTable, TRelations, unknown, TScopes> {
-    if (this.#ownerRelation) return this.#removeOwnerGlobalScopes(names?.length ? names : Object.keys(this.repository.definition.globalScopes))
-    return this.repository.queryWithoutGlobalScopes(names) as ModelQueryBuilder<TTable, TRelations, unknown, TScopes>
+    const query = this.#removeGlobalScopes(names?.length ? names : [...this.#globalScopeNames ?? []])
+    return !this.#ownerRelation && !names?.length ? query.withTrashed() : query
   }
 
-  #removeOwnerGlobalScopes(names: readonly string[]): ModelQueryBuilder<TTable, TRelations, unknown, TScopes> {
-    return (this.#rebuildWithoutScopes?.(new Set(names)) ?? this.asScopedBuilder()) as ModelQueryBuilder<TTable, TRelations, unknown, TScopes>
+  #removeGlobalScopes(names: readonly string[]): ModelQueryBuilder<TTable, TRelations, unknown, TScopes> {
+    const excludesAppliedScope = names.some(name => this.#globalScopeNames?.has(name))
+    const query = excludesAppliedScope ? this.#rebuildWithoutScopes?.(new Set(names)) : undefined
+    return (query ?? this.asScopedBuilder()) as ModelQueryBuilder<TTable, TRelations, unknown, TScopes>
   }
 
   limit(value?: number): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
@@ -2102,6 +2104,7 @@ class ModelQueryBuilderBase<
     query: ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>,
     operation: (previous: ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>) => ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    query.#globalScopeNames = this.#globalScopeNames
     const rebuild = this.#rebuildWithoutScopes
     if (rebuild) {
       query.#rebuildWithoutScopes = names => operation(rebuild(names))
@@ -2111,6 +2114,7 @@ class ModelQueryBuilderBase<
 
   [applyNamedGlobalScope](name: string, scope: (query: ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>) => ModelQueryBuilder<TTable, TRelations, TLoaded>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
     const query = this.applyGlobalScope(scope)
+    query.#globalScopeNames = new Set([...this.#globalScopeNames ?? [], name])
     query.#rebuildWithoutScopes = names => {
       const previous = this.#rebuildWithoutScopes?.(names) ?? this.asScopedBuilder()
       return names.has(name) ? previous : previous[applyNamedGlobalScope](name, scope)

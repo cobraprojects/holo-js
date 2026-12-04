@@ -1,0 +1,103 @@
+import { beforeEach, expect, expectTypeOf, it } from 'vitest'
+import { column, defineGeneratedTable, defineModel, hasMany, holoRuntimeInternals, resetDB } from '../src'
+import { openDatabase } from './support/database'
+
+beforeEach(() => resetDB())
+
+async function fixture(namedScope: boolean) {
+  const { db, schema, table } = await openDatabase('sqlite', { connectionName: 'scoped-removal' })
+  const rows = defineGeneratedTable('scope_removal_rows', {
+    id: column.string().primaryKey(), ownerId: column.integer(), tenantId: column.string(),
+    active: column.boolean(), deleted_at: column.timestamp().nullable(),
+  })
+  await schema.createTable(rows.tableName, table => {
+    table.string('id').primaryKey()
+    table.integer('ownerId')
+    table.string('tenantId')
+    table.boolean('active')
+    table.timestamp('deleted_at').nullable()
+  })
+  await db.table(table).insert({ id: 1, name: 'owner' })
+  await db.table(rows).insert([
+    { id: 'active', ownerId: 1, tenantId: 'one', active: true, deleted_at: null },
+    { id: 'inactive', ownerId: 1, tenantId: 'one', active: false, deleted_at: null },
+    { id: 'deleted', ownerId: 1, tenantId: 'one', active: false, deleted_at: new Date('2026-01-01') },
+    { id: 'foreign', ownerId: 2, tenantId: 'one', active: true, deleted_at: null },
+    { id: 'tenant', ownerId: 1, tenantId: 'two', active: true, deleted_at: null },
+  ])
+  const Note = defineModel(table, { name: 'RemovalNote' })
+  const Row = defineModel(rows, {
+    name: 'RemovalRow', softDeletes: true, timestamps: false, fillable: ['active'],
+    globalScopes: namedScope ? { active: query => query.where('active', true) } : {},
+    relations: { notes: hasMany(() => Note, 'id', 'ownerId') },
+  })
+  const Owner = defineModel(table, { name: 'RemovalOwner', relations: { rows: hasMany(() => Row, 'ownerId') } })
+  const owner = await Owner.findOrFail(1)
+  return { db, rows, Row, owner }
+}
+
+const queryKinds = ['plain', 'owner', 'removed', 'ownerRemoved'] as const
+const removals = ['all', 'empty', 'missing', 'missingList', 'repeated'] as const
+
+it.each(queryKinds.flatMap(kind => removals.map(removal => ({ kind, removal }))))('preserves caller isolation for $removal scope removal on a $kind query', async ({ kind, removal }) => {
+  const named = kind === 'removed' || kind === 'ownerRemoved'
+  const { db, rows, Row, owner } = await fixture(named)
+  const base = kind === 'owner' || kind === 'ownerRemoved' ? await holoRuntimeInternals.relationQuery(owner, 'rows') : Row.query()
+  const unscoped = named ? base.withoutGlobalScope('active') : base
+  const restricted = unscoped.withTrashed().where('ownerId', 1).where('tenantId', 'one').orderBy('id')
+  const query = removal === 'all' ? restricted.withoutGlobalScopes()
+    : removal === 'empty' ? restricted.withoutGlobalScopes([])
+      : removal === 'missing' ? restricted.withoutGlobalScope('missing')
+        : removal === 'missingList' ? restricted.withoutGlobalScopes(['missing'])
+          : restricted.withoutGlobalScope('active').withoutGlobalScopes(['active'])
+  expect(query.getConnection()).toBe(db)
+  expect(await query.pluck('id')).toEqual(['active', 'deleted', 'inactive'])
+  expect(await query.where(inner => inner.where('id', 'active').orWhere('id', 'foreign')).pluck('id')).toEqual(['active'])
+  expect(await query.offset(1).limit(1).pluck('id')).toEqual(['deleted'])
+  const ids = query.select('id').getTableQueryBuilder()
+  expect(await db.table(rows).whereInSub('id', ids).orderBy('id').pluck('id')).toEqual(['active', 'deleted', 'inactive'])
+  expect((await query.where('id', 'in', ['active', 'foreign', 'tenant']).update({ active: false })).affectedRows).toBe(1)
+  expect(await db.table(rows).where('id', 'foreign').value('active')).toBe(true)
+  expect(await db.table(rows).where('id', 'tenant').value('active')).toBe(true)
+})
+
+it('treats a missing named scope as a no-op when other named scopes remain', async () => {
+  const { Row } = await fixture(true)
+  const query = Row.query().where('ownerId', 1).where('tenantId', 'one').orderBy('id')
+  expect(await query.withoutGlobalScope('missing').pluck('id')).toEqual(['active'])
+  expect(await query.withoutGlobalScopes(['missing']).pluck('id')).toEqual(['active'])
+})
+
+it('retains caller eager loads, aggregate loads, casts, selections and bounds during no-op removal', async () => {
+  const { Row } = await fixture(false)
+  const customized = Row.query().where('ownerId', 1).where('tenantId', 'one')
+    .with('notes').withCount('notes').withCasts({ tenantId: { get: value => `cast:${String(value)}` } })
+    .select('id', 'ownerId', 'tenantId').orderBy('id', 'desc').limit(1).offset(0)
+  const removed = customized.withoutGlobalScope('missing')
+  const entity = await removed.firstOrFail()
+  expect(entity.toJSON()).toMatchObject({ id: 'inactive', tenantId: 'cast:one', notes_count: 1, notes: [{ id: 1 }] })
+  expect(entity.toJSON()).not.toHaveProperty('active')
+  expectTypeOf(entity.id).toEqualTypeOf<string>()
+  expectTypeOf(entity.notes).toBeFunction()
+  expectTypeOf(entity.toAttributes()).not.toHaveProperty('notes_count')
+  const reloaded = await removed.with('notes').withCount('notes').firstOrFail()
+  expectTypeOf(reloaded.notes[0]!.id).toEqualTypeOf<number>()
+  expectTypeOf(reloaded.toAttributes().notes_count).toEqualTypeOf<number | undefined>()
+})
+
+it.each(['single', 'mixedList', 'all'] as const)('retains caller predicates when an ordinary %s removal excludes an applied scope', async removal => {
+  const { Row } = await fixture(true)
+  const restricted = Row.query().withTrashed().where('ownerId', 1).where('tenantId', 'one').orderBy('id')
+  const query = removal === 'single' ? restricted.withoutGlobalScope('active')
+    : removal === 'mixedList' ? restricted.withoutGlobalScopes(['missing', 'active']) : restricted.withoutGlobalScopes()
+  expect(await query.pluck('id')).toEqual(['active', 'deleted', 'inactive'])
+  expect(await query.withoutGlobalScope('active').withoutGlobalScope('missing').pluck('id')).toEqual(['active', 'deleted', 'inactive'])
+})
+
+it('preserves soft-delete modes for missing names and the existing ordinary all-scope removal mode', async () => {
+  const { Row } = await fixture(false)
+  const restricted = Row.query().where('ownerId', 1).where('tenantId', 'one').orderBy('id')
+  expect(await restricted.withoutGlobalScope('missing').pluck('id')).toEqual(['active', 'inactive'])
+  expect(await restricted.onlyTrashed().withoutGlobalScopes(['missing']).pluck('id')).toEqual(['deleted'])
+  expect(await restricted.withoutGlobalScopes().pluck('id')).toEqual(['active', 'deleted', 'inactive'])
+})
