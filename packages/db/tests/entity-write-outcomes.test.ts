@@ -151,3 +151,16 @@ it.each([
   }
   expect((await Row.findOrFail(1)).get('settings')).toEqual({ profile: stored })
 })
+
+it('rejects a suppressed update whose requested text only matches under the column collation', async () => {
+  const { db, table, schema } = await openDatabase('sqlite')
+  const rows = defineGeneratedTable(`${table.tableName}_collated`, { id: column.integer().primaryKey(), name: column.string() })
+  await db.executeCompiled({ sql: `CREATE TABLE ${rows.tableName} (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL)`, source: 'schema' })
+  onTestFinished(() => schema.dropTable(rows.tableName))
+  const Row = defineModel(rows, { timestamps: false, fillable: ['id', 'name'] })
+  const entity = await Row.create({ id: 1, name: 'alpha' })
+  await db.executeCompiled({ sql: `CREATE TRIGGER ignore_collated_update BEFORE UPDATE OF name ON ${rows.tableName} BEGIN SELECT RAISE(IGNORE); END`, source: 'schema' })
+  await expect(entity.update({ name: 'ALPHA' })).rejects.toBeInstanceOf(ModelNotFoundException)
+  expect(entity.getDirty()).toEqual({ name: 'ALPHA' })
+  expect((await Row.findOrFail(1)).get('name')).toBe('alpha')
+})

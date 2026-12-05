@@ -149,6 +149,7 @@ class ModelQueryBuilderBase<
   TJoinedTables extends string = never,
 > {
   readonly #ownerRelation?: OwnerRelationProjection
+  #captureReplayValues = false
   #globalScopeNames?: ReadonlySet<string>
   #rebuildWithoutScopes?: (names: ReadonlySet<string>) => ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
 
@@ -306,6 +307,7 @@ class ModelQueryBuilderBase<
       this.repository,
       alias === undefined ? tableQuery : aliasTableSource(tableQuery, alias),
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    nested.#captureReplayValues = this.#captureReplayValues || this.#rebuildWithoutScopes !== undefined
     const callbackResult = callback(nested)
     const result = callbackResult instanceof ModelQueryBuilderBase ? callbackResult : nested
     return result.getTableQueryBuilder().getPlan().predicates
@@ -327,11 +329,7 @@ class ModelQueryBuilderBase<
       )
     }
 
-    const previousAlias = this.tableQuery.getPlan().source.alias
-    const { source } = query.getPlan()
-    return previousAlias && previousAlias !== source.alias
-      ? requalifyTableSource(next, previousAlias)
-      : next
+    return next
   }
 
   from(table: string): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
@@ -2085,7 +2083,7 @@ class ModelQueryBuilderBase<
     values: TValues,
     transform: (table: TableQueryBuilder<TTable, Record<string, unknown>>, ...values: TValues) => TableQueryBuilder<TTable, Record<string, unknown>>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    const snapshot = this.#rebuildWithoutScopes ? snapshotAttributes({ values }).values : values
+    const snapshot = this.#captureReplayValues || this.#rebuildWithoutScopes ? snapshotAttributes({ values }).values : values
     return this.clone(rows => transform(rows, ...snapshot))
   }
 
@@ -2101,13 +2099,20 @@ class ModelQueryBuilderBase<
       softDeleteMode ?? this.softDeleteMode,
       this.#ownerRelation,
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
-    return this.#remember(query, previous => previous.clone(transform, softDeleteMode))
+    const previousAlias = this.tableQuery.getPlan().source.alias
+    return this.#remember(query, previous => previous.clone(rows => {
+      const transformed = transform(rows)
+      return previousAlias && previousAlias !== rows.getPlan().source.alias
+        ? requalifyTableSource(transformed, previousAlias)
+        : transformed
+    }, softDeleteMode))
   }
 
   #remember(
     query: ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>,
     operation: (previous: ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>) => ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    query.#captureReplayValues = this.#captureReplayValues
     query.#globalScopeNames = this.#globalScopeNames
     const rebuild = this.#rebuildWithoutScopes
     if (rebuild) {

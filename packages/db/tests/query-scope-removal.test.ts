@@ -150,3 +150,31 @@ it('rebinds grouped excluded keys to an unaliased schema-qualified table', async
   const query = Row.query().where(query => query.whereKeyNot('active')).withoutGlobalScope('aliased').orderBy('id')
   expect(await query.pluck('id')).toEqual(['foreign', 'inactive', 'tenant'])
 })
+
+it('retains grouped JSON filters when the caller changes the original object before scope removal', async () => {
+  const { db, table } = await openDatabase('sqlite')
+  await db.table(table).insert([
+    { id: 1, name: 'Ada', active: true, settings: { profile: { name: 'Ada' } } },
+    { id: 2, name: 'Grace', active: true, settings: { profile: { name: 'Grace' } } },
+  ])
+  const Row = defineModel(table, {
+    timestamps: false,
+    globalScopes: { active: query => query.where('active', true) },
+  })
+  const filter = { profile: { name: 'Ada' } }
+  const query = Row.query().where(query => query.whereJsonContains('settings', filter))
+  filter.profile.name = 'Grace'
+  expect(await query.withoutGlobalScope('active').pluck('id')).toEqual([1])
+})
+
+it('rebinds explicit source aliases during scope removal while preserving joined aliases', async () => {
+  const { rows } = await fixture(false)
+  const Row = defineModel(rows, {
+    softDeletes: true,
+    globalScopes: { aliased: query => query.from(`${rows.tableName} as scoped`) },
+  })
+  const query = Row.query().join(`${rows.tableName} as peer`, 'scoped.id', '=', 'peer.id')
+    .where('scoped.tenantId', 'one').where('peer.ownerId', 1)
+    .select('scoped.id').orderBy('scoped.id')
+  expect(await query.withoutGlobalScope('aliased').pluck('id')).toEqual(['active', 'inactive'])
+})

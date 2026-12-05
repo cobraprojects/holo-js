@@ -1465,30 +1465,23 @@ export class ModelRepository<
   private async updateEntityRow(query: TableQueryBuilder<TTable, Record<string, unknown>>, values: Readonly<Record<string, unknown>>): Promise<void> {
     const result = await query.update(values)
     if (result.affectedRows !== 0) return
-    let matching = query
-    const structured = new Map<string, object>()
-    for (const [column, value] of Object.entries(values)) {
-      if (column.includes('->') && value !== null && typeof value === 'object') {
-        structured.set(column, value)
-      } else {
-        matching = matching.where(column as Parameters<typeof query.where>[0], value)
-      }
-    }
-    if (structured.size === 0) {
-      if (!await matching.exists()) throw new ModelNotFoundException(this.definition.name)
-      return
-    }
-    const columns = [...new Set([...structured.keys()].map(column => column.split('->', 1)[0]!.trim()))]
-    const row = await matching.select(...columns as ModelColumnName<TTable>[]).first<Record<string, unknown>>()
+    const columns = [...new Set(Object.keys(values).map(column => column.split('->', 1)[0]!.trim()))]
+    const row = await query.select(...columns as ModelColumnName<TTable>[]).first<Record<string, unknown>>()
     if (!row) throw new ModelNotFoundException(this.definition.name)
-    for (const [column, expected] of structured) {
-      const [root, ...path] = column.split('->').map(segment => segment.trim())
-      const stored = row[root!.slice(root!.lastIndexOf('.') + 1)]
-      let actual: unknown = typeof stored === 'string' ? JSON.parse(stored) : stored
+    const connection = this.getConnection()
+    const table = getLoadedTableDefinition(connection, this.definition.table.tableName) ?? this.definition.table
+    const dialect = connection.getDriver() as SchemaDialectName
+    for (const [key, expected] of Object.entries(values)) {
+      const [root, ...path] = key.split('->').map(segment => segment.trim())
+      const name = root!.slice(root!.lastIndexOf('.') + 1)
+      const column = ownEntry(table.columns, name)
+      let actual = column ? normalizeDialectReadValue(dialect, column, row[name]) : row[name]
       for (const segment of path) {
         actual = actual !== null && typeof actual === 'object' ? ownEntry(actual as Record<string, unknown>, segment) : undefined
       }
-      if (!valuesAreEqual(actual, JSON.parse(JSON.stringify(expected)))) throw new ModelNotFoundException(this.definition.name)
+      const normalized = path.length ? JSON.parse(JSON.stringify(expected))
+        : column ? normalizeDialectReadValue(dialect, column, expected) : expected
+      if (!valuesAreEqual(actual, normalized)) throw new ModelNotFoundException(this.definition.name)
     }
   }
 
