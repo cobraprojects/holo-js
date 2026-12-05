@@ -25,7 +25,7 @@ import { isUniqueConstraintError } from './constraintErrors'
 import { listDynamicRelationNames, resolveDynamicRelation } from './dynamicRelations'
 import { normalizeQualifiedRelationKeys } from './qualifiedRelationKeys'
 import { areModelGuardsDisabled, withoutModelEvents } from './eventState'
-import { ModelQueryBuilder, bindOwnerRelation, loadRelationsOn, whereIntegerKeysIn, withoutRelationLoads } from './ModelQueryBuilder'
+import { ModelQueryBuilder, applyNamedGlobalScope, bindOwnerRelation, loadRelationsOn, whereIntegerKeysIn, withoutRelationLoads } from './ModelQueryBuilder'
 import { ModelEventDispatcher } from './ModelEventDispatcher'
 import { ModelValueTransformer } from './ModelValueTransformer'
 import {
@@ -826,8 +826,11 @@ export class ModelRepository<
     related: ModelRepository,
     alias: string,
     constraint?: RelationConstraint,
+    excludedGlobalScopes: readonly string[] = [],
   ): TableQueryBuilder<TableDefinition, Record<string, unknown>> {
-    const scoped = withoutRowLock(this.applyRelationConstraint(relation, related, constraint, alias).getTableQueryBuilder().reorder().limit().offset())
+    const query = this.applyRelationConstraint(relation, related, constraint, alias)
+    const included = excludedGlobalScopes.length ? query.withoutGlobalScopes(excludedGlobalScopes) : query
+    const scoped = withoutRowLock(included.getTableQueryBuilder().reorder().limit().offset())
     const previousAlias = scoped.getPlan().source.alias
     const constrained = previousAlias === alias
       ? requalifyTableSource(scoped)
@@ -1451,7 +1454,7 @@ export class ModelRepository<
         return this.finishUnchangedSave(entity)
       }
 
-      await this.writeQuery().where(primaryKey, id).getTableQueryBuilder().update(dirty)
+      await this.updateEntityRow(this.writeQuery().where(primaryKey, id).getTableQueryBuilder(), dirty)
       marks.sqlCompleted()
       this.applyStoredValues(entity, dirty, written, marks)
       await this.dispatchEvent('updated', entity)
@@ -1460,6 +1463,33 @@ export class ModelRepository<
       entity.finishSave()
       return entity
     })
+  }
+
+  private async updateEntityRow(query: TableQueryBuilder<TTable, Record<string, unknown>>, values: Readonly<Record<string, unknown>>): Promise<void> {
+    const result = await query.update(values)
+    if (result.affectedRows !== 0) return
+    const columns = [...new Set(Object.keys(values).map(column => column.split('->', 1)[0]!.trim()))]
+    const row = await query.select(...columns as ModelColumnName<TTable>[]).first<Record<string, unknown>>()
+    if (!row) throw new ModelNotFoundException(this.definition.name)
+    const connection = this.getConnection()
+    const table = getLoadedTableDefinition(connection, this.definition.table.tableName) ?? this.definition.table
+    const dialect = connection.getDriver() as SchemaDialectName
+    for (const [key, expected] of Object.entries(values)) {
+      const [root, ...path] = key.split('->').map(segment => segment.trim())
+      const name = root!.slice(root!.lastIndexOf('.') + 1)
+      const column = ownEntry(table.columns, name)
+      let actual = column ? normalizeDialectReadValue(dialect, column, row[name]) : row[name]
+      for (const segment of path) {
+        actual = actual !== null && typeof actual === 'object' ? ownEntry(actual as Record<string, unknown>, segment) : undefined
+      }
+      const normalized = path.length ? JSON.parse(JSON.stringify(expected))
+        : column ? normalizeDialectReadValue(dialect, column, expected) : expected
+      if (!valuesAreEqual(actual, normalized)) throw new ModelNotFoundException(this.definition.name)
+    }
+  }
+
+  private assertEntityWriteMatched(affectedRows: number | undefined): void {
+    if (affectedRows === 0) throw new ModelNotFoundException(this.definition.name)
   }
 
   private writeQuery(): ModelQueryBuilder<TTable, RelationMap, unknown, TScopes> {
@@ -1535,12 +1565,13 @@ export class ModelRepository<
       if (deletedAtColumn) {
         const deletedAt = this.valueTransformer.freshTimestamp()
         const written = this.softDeleteWrite(deletedAtColumn, deletedAt)
-        await this.query().withTrashed().getTableQueryBuilder().where(primaryKey as never, id).update(written)
+        await this.updateEntityRow(this.writeQuery().where(primaryKey, id).getTableQueryBuilder(), written)
         entity.forceFill(this.normalizeFromStorage(written as Partial<ModelRecord<TTable>>))
         entity.syncOriginalAttributes(Object.keys(written))
         await this.dispatchEvent('trashed', entity)
       } else {
-        await this.query().where(primaryKey, id).delete()
+        const result = await this.writeQuery().where(primaryKey, id).getTableQueryBuilder().delete()
+        this.assertEntityWriteMatched(result.affectedRows)
       }
 
       await this.dispatchEvent('deleted', entity)
@@ -1577,7 +1608,7 @@ export class ModelRepository<
       const dirty = this.sanitizeStoredValues(written, 'update')
       const wrote = Object.keys(dirty).length > 0
       if (wrote) {
-        await this.query().withTrashed().getTableQueryBuilder().where(primaryKey as never, id).update(dirty)
+        await this.updateEntityRow(this.writeQuery().where(primaryKey, id).getTableQueryBuilder(), dirty)
         marks.sqlCompleted()
       }
 
@@ -1603,7 +1634,8 @@ export class ModelRepository<
 
       await this.dispatchCancelableEvent('deleting', entity)
       await this.dispatchCancelableEvent('forceDeleting', entity)
-      await this.query().withTrashed().getTableQueryBuilder().where(primaryKey as never, id).delete()
+      const result = await this.writeQuery().where(primaryKey, id).getTableQueryBuilder().delete()
+      this.assertEntityWriteMatched(result.affectedRows)
       await this.dispatchEvent('forceDeleted', entity)
       await this.dispatchEvent('deleted', entity)
       await this.touchOwners(entity)
@@ -1691,8 +1723,6 @@ export class ModelRepository<
     const related = repositoryFor(relation.related)
     const relatedTable = await relationTable(related)
     const query = this.applyRelationConstraint(relation, related)
-    const source = query.getTableQueryBuilder().getPlan().source
-    const binding = source.alias ?? source.tableName
     const value = this.getRelationParentValue(owner, relation)
     const forOwner = <TQueryTable extends string | TableDefinition>(rows: TableQueryBuilder<TQueryTable>, column: string, definition: AnyColumnDefinition | undefined) => {
       const keys = keysForColumn(value == null ? [] : [value], definition, related.getConnection().getDriver())
@@ -1702,7 +1732,10 @@ export class ModelRepository<
       }
       return rows.where(column as never, 'in', keys)
     }
-    const qualified = (column: string) => `${binding}.${column}`
+    const qualified = (rows: TableQueryBuilder<TableDefinition>, column: string) => {
+      const source = rows.getPlan().source
+      return `${source.alias ?? source.tableName}.${column}`
+    }
 
     const joinKeyCasts = (source: AnyColumnDefinition | undefined, target: string) => {
       const definition = ownEntry(relatedTable.columns, target)
@@ -1712,7 +1745,7 @@ export class ModelRepository<
       }
     }
 
-    const selectRelated = (rows: TableQueryBuilder<TableDefinition>) => rows.getPlan().selections.length ? rows : rows.select(qualified('*'))
+    const selectRelated = (rows: TableQueryBuilder<TableDefinition>) => rows.getPlan().selections.length ? rows : rows.select(qualified(rows, '*'))
 
     if (relation.kind === 'hasOneThrough' || relation.kind === 'hasManyThrough') {
       const through = repositoryFor(relation.through)
@@ -1726,7 +1759,7 @@ export class ModelRepository<
       const aliases = keys.map((_, index) => `__holo_through_${index}`)
       const scoped = forOwner(links, `${table}.${relation.firstKey}`, ownEntry(throughTable.columns, relation.firstKey))
         .select(`${table}.${relation.secondLocalKey} as ${link}`, ...keys.map((key, index) => `${table}.${key} as ${aliases[index]}`))
-      return query[bindOwnerRelation](rows => joinOnKeyColumns(selectRelated(rows), scoped, `__holo_through.${link}`, qualified(relation.secondKey),
+      return query[bindOwnerRelation](rows => joinOnKeyColumns(selectRelated(rows), scoped, `__holo_through.${link}`, qualified(rows, relation.secondKey),
         joinKeyCasts(ownEntry(throughTable.columns, relation.secondLocalKey), relation.secondKey), '__holo_through'), {
         selections: [], linkCursorKeys: aliases.map(alias => `__holo_through.${alias}`),
       })
@@ -1758,7 +1791,7 @@ export class ModelRepository<
       const links = forOwner(pivot, parent, ownEntry(definition.columns, parent))
         .select(...selected.map(column => `${column} as ${alias(column)}`))
       return query[bindOwnerRelation](rows => {
-        let joined = joinOnKeyColumns(selectRelated(rows), links as TableQueryBuilder<TableDefinition>, `__holo_pivot.${alias(target)}`, qualified(relation.relatedKey),
+        let joined = joinOnKeyColumns(selectRelated(rows), links as TableQueryBuilder<TableDefinition>, `__holo_pivot.${alias(target)}`, qualified(rows, relation.relatedKey),
           joinKeyCasts(ownEntry(definition.columns, target), relation.relatedKey), '__holo_pivot')
         for (const order of relation.pivotOrderBy) joined = joined.orderBy(`__holo_pivot.${alias(order.column)}`, order.direction)
         return joined
@@ -1778,13 +1811,13 @@ export class ModelRepository<
 
     const column = relation.kind === 'belongsTo' ? relation.ownerKey : 'morphIdColumn' in relation ? relation.morphIdColumn : relation.foreignKey
     const definition = ownEntry(relatedTable.columns, column)
-    return query[bindOwnerRelation](rows => {
-      let scoped = forOwner(rows, qualified(column), definition)
-      if ('morphTypeColumn' in relation) scoped = scoped.where(qualified(relation.morphTypeColumn), this.getMorphTypeValue())
+    return query[bindOwnerRelation]((rows, excludedGlobalScopes) => {
+      let scoped = forOwner(rows, qualified(rows, column), definition)
+      if ('morphTypeColumn' in relation) scoped = scoped.where(qualified(rows, relation.morphTypeColumn), this.getMorphTypeValue())
       if (relation.kind === 'hasOneOfMany' || relation.kind === 'morphOneOfMany') {
         const peersAlias = '__holo_one_of_many'
-        const peers = forOwner(this.createOneOfManyPeers(relation, related, peersAlias), `${peersAlias}.${column}`, definition)
-        scoped = scoped.whereSub(qualified(related.definition.primaryKey), '=', this.oneOfManyWinner(relation, related, peersAlias, peers))
+        const peers = forOwner(this.createOneOfManyPeers(relation, related, peersAlias, undefined, excludedGlobalScopes), `${peersAlias}.${column}`, definition)
+        scoped = scoped.whereSub(qualified(rows, related.definition.primaryKey), '=', this.oneOfManyWinner(relation, related, peersAlias, peers))
       }
       return scoped
     })
@@ -1866,7 +1899,7 @@ export class ModelRepository<
         if (excludedGlobalScopes.has(name)) {
           continue
         }
-        query = query.applyGlobalScope(scope)
+        query = query[applyNamedGlobalScope](name, scope)
       }
     }
 
@@ -3812,11 +3845,13 @@ export class ModelRepository<
     if (
       expected.definition.table.tableName !== actual.definition.table.tableName
       || expected.definition.name !== actual.definition.name
+      || expected.getConnection().getContextId() !== actual.getConnection().getContextId()
+      || Object.entries(expected.definition.globalScopes).some(([name, scope]) => actual.definition.globalScopes[name] !== scope)
     ) {
       throw new SecurityError(`Relation "${relationName}" on model "${this.definition.name}" expects related model "${expected.definition.name}".`)
     }
 
-    return expected
+    return ModelRepository.from(actual.definition, expected.getConnection())
   }
 
   private syncRelationAfterPersistence(

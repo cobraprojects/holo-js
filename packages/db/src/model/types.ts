@@ -742,17 +742,30 @@ export type OwnerRelationQuery<TRelation extends RelationDefinition> = ModelQuer
   RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>, LoadedPivotOfRelation<TRelation>, RelatedScopesOfRelation<TRelation>
 >
 
+type WithRelatedEntityExtensions<TRelation extends RelationDefinition, TEntity>
+  = TRelation extends { readonly related: () => infer TReference }
+    ? ResolveModelDefinition<TReference> extends { hydrate(row: never): infer THydrated }
+      ? Exclude<keyof Awaited<THydrated>, keyof Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>>> extends infer TKey
+        ? [TKey] extends [never]
+          ? TEntity
+          : TEntity & Pick<Awaited<THydrated>, Extract<TKey, keyof Awaited<THydrated>>>
+        : TEntity
+      : TEntity
+    : TEntity
+
 type ResolveRelationEntity<TRelation extends RelationDefinition>
-  = TRelation extends { readonly pivotAccessor: string }
-    ? Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>> & LoadedPivotOfRelation<TRelation>
-    : Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>>
+  = WithRelatedEntityExtensions<TRelation,
+    TRelation extends { readonly pivotAccessor: string }
+      ? Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>> & LoadedPivotOfRelation<TRelation>
+      : Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>>
+  >
 
 type ResolveNestedRelationEntity<TRelation extends RelationDefinition, TLoaded>
-  = EntityWithLoaded<
+  = WithRelatedEntityExtensions<TRelation, EntityWithLoaded<
     RelatedEntityTable<TRelation>,
     RelatedRelationsOfRelation<TRelation>,
     TLoaded & LoadedPivotOfRelation<TRelation>
-  >
+  >>
 
 /**
  * Wraps a base entity type in the correct cardinality for a relation:
@@ -860,7 +873,7 @@ type SerializeLoadedValue<TValue>
 export type SerializeLoaded<TLoaded>
   = unknown extends TLoaded
     ? unknown
-    : { readonly [K in keyof TLoaded]: SerializeLoadedValue<TLoaded[K]> }
+    : { readonly [K in keyof TLoaded as TLoaded[K] extends (...args: never[]) => unknown ? never : K]: SerializeLoadedValue<TLoaded[K]> }
 
 /**
  * The serialized (JSON) form of an entity with eager-loaded relations.

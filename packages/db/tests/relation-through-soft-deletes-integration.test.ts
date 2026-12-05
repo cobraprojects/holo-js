@@ -77,7 +77,9 @@ describe.each(integrationDrivers(['sqlite', 'postgres', 'mysql'] as const))('thr
     expect(await deleted.count()).toBe(0)
     expect(await softDeletedNotes.count()).toBe(0)
     expect(await softDeletedNotes.withTrashed().pluck('id')).toEqual([300])
-    expect(() => deleted.withoutGlobalScopes()).toThrow(/relationship/)
+    expect(await deleted.withoutGlobalScopes().count()).toBe(0)
+    expect(await softDeletedNotes.withoutGlobalScopes().count()).toBe(0)
+    expect(await softDeletedNotes.withoutGlobalScopes().withTrashed().pluck('id')).toEqual([300])
   })
 
   it.each(['notes', 'firstNote'] as const)('skips through rows the through model soft deletes in %s filters, as eager loading does', async (name) => {

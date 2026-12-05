@@ -13,12 +13,12 @@ import {
   resolveCursorPaginationOptions,
 } from '../query/pagination'
 import { queryBatches, visitRows } from '../query/traversal'
-import { aliasTableSource, projectModelRows, resolveAggregateSource, scopeOwnerWrites, TableQueryBuilder, whereResolvedColumn } from '../query/TableQueryBuilder'
-import { isAwaitingGeneratedTableIdentity } from '../schema/generated'
+import { aliasTableSource, projectModelRows, requalifyTableSource, resolveAggregateSource, scopeOwnerWrites, TableQueryBuilder, whereResolvedColumn } from '../query/TableQueryBuilder'
 import { knownJoinedColumns, resolveSourceColumnName, selectionOutputName, selectsJoinedColumn } from '../query/modelRowProjection'
 import { readAllColumnsSelectionTable } from '../query/ast'
 import type { JoinedTableName } from '../query/selectionTypes'
 import { resolveMorphSelector } from './morphRegistry'
+import { snapshotAttributes } from './entityRuntime'
 import type { ModelCollection } from './collection'
 import type { DatabaseContext } from '../core/DatabaseContext'
 import type { DriverExecutionResult } from '../core/types'
@@ -109,6 +109,7 @@ type TableQueryPredicates<TTable extends TableDefinition> =
   ReturnType<TableQueryBuilder<TTable, Record<string, unknown>>['getPlan']>['predicates']
 
 export const bindOwnerRelation = Symbol('bindOwnerRelation')
+export const applyNamedGlobalScope = Symbol('applyNamedGlobalScope')
 
 interface OwnerRelationProjection {
   readonly linkCursorKeys?: readonly string[]
@@ -148,6 +149,9 @@ class ModelQueryBuilderBase<
   TJoinedTables extends string = never,
 > {
   readonly #ownerRelation?: OwnerRelationProjection
+  #captureReplayValues = false
+  #globalScopeNames?: ReadonlySet<string>
+  #rebuildWithoutScopes?: (names: ReadonlySet<string>) => ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
 
   constructor(
     private readonly repository: ModelRepository<TTable, TScopes>,
@@ -241,13 +245,8 @@ class ModelQueryBuilderBase<
     }
   }
 
-  private isAwaitingTableIdentity(): boolean {
-    const { definition } = this.repository
-    return isAwaitingGeneratedTableIdentity(definition.table.tableName, definition.connectionName)
-  }
-
-  private qualifiedKeyName(): ModelColumnName<TTable> {
-    const { source } = this.tableQuery.getPlan()
+  private qualifiedKeyName(tableQuery = this.tableQuery): ModelColumnName<TTable> {
+    const { source } = tableQuery.getPlan()
     return `${source.alias ?? source.tableName}.${this.repository.definition.primaryKey}` as ModelColumnName<TTable>
   }
 
@@ -265,7 +264,7 @@ class ModelQueryBuilderBase<
     const query = scope(this.asScopedBuilder())
     if (this.#ownerRelation && this.#ownerRelation !== query.#ownerRelation) throw new RelationError('The scope must return a query for the same owner relationship.')
     const predicates = query.tableQuery.getPlan().predicates
-    return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
+    return this.#remember(new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
       this.repository,
       query.tableQuery.withPredicates([]),
       query.eagerLoads,
@@ -275,18 +274,19 @@ class ModelQueryBuilderBase<
       [...query.scopePredicates, ...(predicates.length > 0 ? [{ kind: 'group' as const, predicates }] : [])],
       query.softDeleteMode,
       this.#ownerRelation,
-    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>, query => query.applyGlobalScope(scope))
   }
 
   [bindOwnerRelation](
-    bind: (table: TableQueryBuilder<TTable, Record<string, unknown>>) => TableQueryBuilder<TTable, Record<string, unknown>>,
+    bind: (table: TableQueryBuilder<TTable, Record<string, unknown>>, excludedGlobalScopes: readonly string[]) => TableQueryBuilder<TTable, Record<string, unknown>>,
     projection: OwnerRelationProjection = { selections: [] },
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
     if (this.tableQuery.getPlan().unions.length) throw new RelationError('An owner relationship cannot include an unscoped union.')
     const predicates = this.tableQuery.getPlan().predicates
-    const table = bind(this.tableQuery.withPredicates([]))
+    const excludedGlobalScopes = Object.keys(this.repository.definition.globalScopes).filter(name => !this.#globalScopeNames?.has(name))
+    const table = bind(this.tableQuery.withPredicates([]), excludedGlobalScopes)
     const ownerPredicates = table.getPlan().predicates
-    return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
+    return this.#remember(new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
       this.repository,
       scopeOwnerWrites(table.withPredicates([]), this.repository.definition.primaryKey),
       this.eagerLoads,
@@ -296,7 +296,7 @@ class ModelQueryBuilderBase<
       [...this.scopePredicates, ...[predicates, ownerPredicates].filter(group => group.length).map(group => ({ kind: 'group' as const, predicates: group }))],
       this.softDeleteMode,
       projection,
-    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>, query => query[bindOwnerRelation](bind, projection))
   }
 
   private collectNestedPredicates(
@@ -308,6 +308,7 @@ class ModelQueryBuilderBase<
       this.repository,
       alias === undefined ? tableQuery : aliasTableSource(tableQuery, alias),
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    nested.#captureReplayValues = this.#captureReplayValues || this.#rebuildWithoutScopes !== undefined
     const callbackResult = callback(nested)
     const result = callbackResult instanceof ModelQueryBuilderBase ? callbackResult : nested
     return result.getTableQueryBuilder().getPlan().predicates
@@ -334,7 +335,7 @@ class ModelQueryBuilderBase<
 
   from(table: string): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
     if (this.#ownerRelation) throw new RelationError('Changing the relationship source would discard its owner constraint.')
-    return this.clone(this.tableQuery.from(table) as unknown as TableQueryBuilder<TTable, Record<string, unknown>>)
+    return this.clone(rows => rows.from(table) as unknown as TableQueryBuilder<TTable, Record<string, unknown>>)
   }
 
   where(
@@ -352,10 +353,10 @@ class ModelQueryBuilderBase<
         return this.asScopedBuilder()
       }
 
-      return this.clone(this.tableQuery.where(query => this.replayNestedPredicates(query, predicates)))
+      return this.clone(rows => rows.where(query => this.replayNestedPredicates(query, predicates)))
     }
 
-    return this.clone(this.tableQuery.where(columnOrCallback as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.where(columnOrCallback as never, operator, value))
   }
 
   orWhere(
@@ -373,10 +374,10 @@ class ModelQueryBuilderBase<
         return this.asScopedBuilder()
       }
 
-      return this.clone(this.tableQuery.orWhere(query => this.replayNestedPredicates(query, predicates)))
+      return this.clone(rows => rows.orWhere(query => this.replayNestedPredicates(query, predicates)))
     }
 
-    return this.clone(this.tableQuery.orWhere(columnOrCallback as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.orWhere(columnOrCallback as never, operator, value))
   }
 
   whereNot(
@@ -387,7 +388,7 @@ class ModelQueryBuilderBase<
       return this.asScopedBuilder()
     }
 
-    return this.clone(this.tableQuery.whereNot(query => this.replayNestedPredicates(query, predicates)))
+    return this.clone(rows => rows.whereNot(query => this.replayNestedPredicates(query, predicates)))
   }
 
   orWhereNot(
@@ -398,31 +399,31 @@ class ModelQueryBuilderBase<
       return this.asScopedBuilder()
     }
 
-    return this.clone(this.tableQuery.orWhereNot(query => this.replayNestedPredicates(query, predicates)))
+    return this.clone(rows => rows.orWhereNot(query => this.replayNestedPredicates(query, predicates)))
   }
 
   whereExists<TSubTable extends TableDefinition>(
     subquery: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereExists(this.normalizeExistsSubquery(subquery)))
+    return this.clone(rows => rows.whereExists(this.normalizeExistsSubquery(subquery)))
   }
 
   orWhereExists<TSubTable extends TableDefinition>(
     subquery: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereExists(this.normalizeExistsSubquery(subquery)))
+    return this.clone(rows => rows.orWhereExists(this.normalizeExistsSubquery(subquery)))
   }
 
   whereNotExists<TSubTable extends TableDefinition>(
     subquery: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNotExists(this.normalizeExistsSubquery(subquery)))
+    return this.clone(rows => rows.whereNotExists(this.normalizeExistsSubquery(subquery)))
   }
 
   orWhereNotExists<TSubTable extends TableDefinition>(
     subquery: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNotExists(this.normalizeExistsSubquery(subquery)))
+    return this.clone(rows => rows.orWhereNotExists(this.normalizeExistsSubquery(subquery)))
   }
 
   whereSub<TSubTable extends TableDefinition>(
@@ -430,7 +431,7 @@ class ModelQueryBuilderBase<
     operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'in' | 'not in' | 'like',
     subquery: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereSub(column as never, operator, this.normalizeExistsSubquery(subquery)))
+    return this.clone(rows => rows.whereSub(column as never, operator, this.normalizeExistsSubquery(subquery)))
   }
 
   orWhereSub<TSubTable extends TableDefinition>(
@@ -438,49 +439,45 @@ class ModelQueryBuilderBase<
     operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'in' | 'not in' | 'like',
     subquery: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereSub(column as never, operator, this.normalizeExistsSubquery(subquery)))
+    return this.clone(rows => rows.orWhereSub(column as never, operator, this.normalizeExistsSubquery(subquery)))
   }
 
   whereInSub<TSubTable extends TableDefinition>(
     column: ModelColumnName<TTable>,
     subquery: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereInSub(column as never, this.normalizeExistsSubquery(subquery)))
+    return this.clone(rows => rows.whereInSub(column as never, this.normalizeExistsSubquery(subquery)))
   }
 
   whereNotInSub<TSubTable extends TableDefinition>(
     column: ModelColumnName<TTable>,
     subquery: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNotInSub(column as never, this.normalizeExistsSubquery(subquery)))
+    return this.clone(rows => rows.whereNotInSub(column as never, this.normalizeExistsSubquery(subquery)))
   }
 
   whereKey(value: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery[whereResolvedColumn](() => this.qualifiedKeyName(), Array.isArray(value) ? 'in' : '=', value))
+    return this.cloneWithValues([value], (rows, value) => rows[whereResolvedColumn](() => this.qualifiedKeyName(rows), Array.isArray(value) ? 'in' : '=', value))
   }
 
   whereKeyNot(value: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    if (this.isAwaitingTableIdentity()) {
-      return this.clone(this.tableQuery[whereResolvedColumn](() => this.qualifiedKeyName(), Array.isArray(value) ? 'not in' : '!=', value))
-    }
-    const key = this.qualifiedKeyName()
-    return Array.isArray(value) ? this.whereNotIn(key, value) : this.where(key, '!=', value)
+    return this.cloneWithValues([value], (rows, value) => rows[whereResolvedColumn](() => this.qualifiedKeyName(rows), Array.isArray(value) ? 'not in' : '!=', value))
   }
 
   whereNull(column: ModelColumnName<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNull(column as never))
+    return this.clone(rows => rows.whereNull(column as never))
   }
 
   orWhereNull(column: ModelColumnName<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNull(column as never))
+    return this.clone(rows => rows.orWhereNull(column as never))
   }
 
   whereNotNull(column: ModelColumnName<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNotNull(column as never))
+    return this.clone(rows => rows.whereNotNull(column as never))
   }
 
   orWhereNotNull(column: ModelColumnName<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNotNull(column as never))
+    return this.clone(rows => rows.orWhereNotNull(column as never))
   }
 
   when<TValue>(
@@ -512,7 +509,7 @@ class ModelQueryBuilderBase<
   }
 
   orderBy(column: ModelOrderColumn<TTable, TLoaded>, direction: 'asc' | 'desc' = 'asc'): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orderBy(column as never, direction))
+    return this.clone(rows => rows.orderBy(column as never, direction))
   }
 
   latest(column: ModelOrderColumn<TTable, TLoaded> = 'created_at' as ModelColumnName<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
@@ -524,11 +521,11 @@ class ModelQueryBuilderBase<
   }
 
   inRandomOrder(): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.inRandomOrder())
+    return this.clone(rows => rows.inRandomOrder())
   }
 
   reorder(column?: ModelOrderColumn<TTable, TLoaded>, direction: 'asc' | 'desc' = 'asc'): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.reorder(column as never, direction))
+    return this.clone(rows => rows.reorder(column as never, direction))
   }
 
   private selectOrderedAggregates(query: TableQueryBuilder<TTable, Record<string, unknown>>): TableQueryBuilder<TTable, Record<string, unknown>> {
@@ -550,38 +547,38 @@ class ModelQueryBuilderBase<
   }
 
   lock(mode: 'update' | 'share'): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.lock(mode))
+    return this.clone(rows => rows.lock(mode))
   }
 
   lockForUpdate(): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.lockForUpdate())
+    return this.clone(rows => rows.lockForUpdate())
   }
 
   sharedLock(): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.sharedLock())
+    return this.clone(rows => rows.sharedLock())
   }
 
-  // Scope removal rebuilds the entire query from the repository because
-  // there is no way to separate user-added eagerLoads / relationFilters /
-  // aggregateLoads / queryCasts from those injected by the excluded scope.
-  // TLoaded is dropped so the type does not claim relations are loaded when
-  // the excluded scope may have been the one that added them.
   withoutGlobalScope(name: string): ModelQueryBuilder<TTable, TRelations, unknown, TScopes> {
-    if (this.#ownerRelation) throw new RelationError('Removing global scopes would discard the relationship constraints.')
-    return this.repository.queryWithoutGlobalScope(name) as ModelQueryBuilder<TTable, TRelations, unknown, TScopes>
+    return this.#removeGlobalScopes([name])
   }
 
   withoutGlobalScopes(names?: readonly string[]): ModelQueryBuilder<TTable, TRelations, unknown, TScopes> {
-    if (this.#ownerRelation) throw new RelationError('Removing global scopes would discard the relationship constraints.')
-    return this.repository.queryWithoutGlobalScopes(names) as ModelQueryBuilder<TTable, TRelations, unknown, TScopes>
+    const query = this.#removeGlobalScopes(names?.length ? names : [...this.#globalScopeNames ?? []])
+    return !this.#ownerRelation && !names?.length ? query.withTrashed() : query
+  }
+
+  #removeGlobalScopes(names: readonly string[]): ModelQueryBuilder<TTable, TRelations, unknown, TScopes> {
+    const excludesAppliedScope = names.some(name => this.#globalScopeNames?.has(name))
+    const query = excludesAppliedScope ? this.#rebuildWithoutScopes?.(new Set(names)) : undefined
+    return (query ?? this.asScopedBuilder()) as ModelQueryBuilder<TTable, TRelations, unknown, TScopes>
   }
 
   limit(value?: number): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.limit(value))
+    return this.clone(rows => rows.limit(value))
   }
 
   offset(value?: number): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.offset(value))
+    return this.clone(rows => rows.offset(value))
   }
 
   skip(value: number): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
@@ -593,18 +590,18 @@ class ModelQueryBuilderBase<
   }
 
   forPage(page: number, perPage = 15): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.forPage(page, perPage))
+    return this.clone(rows => rows.forPage(page, perPage))
   }
 
   select(...columns: readonly ModelSelectableColumn<TTable, TJoinedTables>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(
-      (this.tableQuery as TableQueryBuilder<TableDefinition, Record<string, unknown>>).select(...columns) as TableQueryBuilder<TTable, Record<string, unknown>>,
+    return this.clone(rows =>
+      (rows as TableQueryBuilder<TableDefinition, Record<string, unknown>>).select(...columns) as TableQueryBuilder<TTable, Record<string, unknown>>,
     )
   }
 
   addSelect(...columns: readonly ModelSelectableColumn<TTable, TJoinedTables>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(
-      (this.tableQuery as TableQueryBuilder<TableDefinition, Record<string, unknown>>).addSelect(...columns) as TableQueryBuilder<TTable, Record<string, unknown>>,
+    return this.clone(rows =>
+      (rows as TableQueryBuilder<TableDefinition, Record<string, unknown>>).addSelect(...columns) as TableQueryBuilder<TTable, Record<string, unknown>>,
     )
   }
 
@@ -612,22 +609,23 @@ class ModelQueryBuilderBase<
     query: SubqueryBuilder<TSubTable>,
     alias: string,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.selectSub(this.normalizeExistsSubquery(query), alias))
+    return this.clone(rows => rows.selectSub(this.normalizeExistsSubquery(query), alias))
   }
 
   addSelectSub<TSubTable extends TableDefinition>(
     query: SubqueryBuilder<TSubTable>,
     alias: string,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.addSelectSub(this.normalizeExistsSubquery(query), alias))
+    return this.clone(rows => rows.addSelectSub(this.normalizeExistsSubquery(query), alias))
   }
 
   distinct(): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.distinct())
+    return this.clone(rows => rows.distinct())
   }
 
   withCasts(casts: Record<string, ModelCastDefinition>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
+    const additions = this.#rebuildWithoutScopes ? { ...casts } : casts
+    return this.#remember(new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
       this.repository,
       this.tableQuery,
       this.eagerLoads,
@@ -635,40 +633,40 @@ class ModelQueryBuilderBase<
       this.aggregateLoads,
       Object.freeze({
         ...this.queryCasts,
-        ...casts,
+        ...additions,
       }),
       this.scopePredicates,
       this.softDeleteMode,
       this.#ownerRelation,
-    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>, query => query.withCasts(additions))
   }
 
   whereColumn(column: ModelColumnReference<TTable>, compareTo: ModelColumnReference<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   whereColumn(column: ModelColumnReference<TTable>, operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'like', compareTo: ModelColumnReference<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   whereColumn(column: ModelColumnReference<TTable>, operatorOrCompareTo: string, compareTo?: ModelColumnReference<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
     return typeof compareTo === 'undefined'
-      ? this.clone(this.tableQuery.whereColumn(column as never, operatorOrCompareTo as never))
-      : this.clone(this.tableQuery.whereColumn(column as never, operatorOrCompareTo as never, compareTo as never))
+      ? this.clone(rows => rows.whereColumn(column as never, operatorOrCompareTo as never))
+      : this.clone(rows => rows.whereColumn(column as never, operatorOrCompareTo as never, compareTo as never))
   }
 
   orWhereColumn(column: ModelColumnReference<TTable>, compareTo: ModelColumnReference<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   orWhereColumn(column: ModelColumnReference<TTable>, operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'like', compareTo: ModelColumnReference<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
   orWhereColumn(column: ModelColumnReference<TTable>, operatorOrCompareTo: string, compareTo?: ModelColumnReference<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
     return typeof compareTo === 'undefined'
-      ? this.clone(this.tableQuery.orWhereColumn(column as never, operatorOrCompareTo as never))
-      : this.clone(this.tableQuery.orWhereColumn(column as never, operatorOrCompareTo as never, compareTo as never))
+      ? this.clone(rows => rows.orWhereColumn(column as never, operatorOrCompareTo as never))
+      : this.clone(rows => rows.orWhereColumn(column as never, operatorOrCompareTo as never, compareTo as never))
   }
 
   whereIn<TSubTable extends TableDefinition>(column: ModelColumnName<TTable>, values: readonly unknown[] | SubqueryBuilder<TSubTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereIn(column as never, this.normalizeWhereInValues(values)))
+    return this.cloneWithValues([this.normalizeWhereInValues(values)], (rows, values) => rows.whereIn(column as never, values))
   }
 
   orWhereIn<TSubTable extends TableDefinition>(column: ModelColumnName<TTable>, values: readonly unknown[] | SubqueryBuilder<TSubTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereIn(column as never, this.normalizeWhereInValues(values)))
+    return this.cloneWithValues([this.normalizeWhereInValues(values)], (rows, values) => rows.orWhereIn(column as never, values))
   }
 
   [withoutRelationLoads](): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
+    return this.#remember(new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
       this.repository,
       this.tableQuery,
       [],
@@ -678,7 +676,7 @@ class ModelQueryBuilderBase<
       this.scopePredicates,
       this.softDeleteMode,
       this.#ownerRelation,
-    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>, query => query[withoutRelationLoads]())
   }
 
   async [loadRelationsOn](entities: readonly Entity<TTable, TRelations>[]): Promise<void> {
@@ -687,190 +685,190 @@ class ModelQueryBuilderBase<
   }
 
   [whereIntegerKeysIn](values: readonly (number | bigint)[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.withPredicates([
-      ...this.tableQuery.getPlan().predicates,
-      { kind: 'integer-in', boolean: 'and', column: this.qualifiedKeyName(), values },
+    return this.cloneWithValues([values], (rows, values) => rows.withPredicates([
+      ...rows.getPlan().predicates,
+      { kind: 'integer-in', boolean: 'and', column: this.qualifiedKeyName(rows), values },
     ]))
   }
 
   whereNotIn<TSubTable extends TableDefinition>(column: ModelColumnName<TTable>, values: readonly unknown[] | SubqueryBuilder<TSubTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNotIn(column as never, this.normalizeWhereInValues(values)))
+    return this.cloneWithValues([this.normalizeWhereInValues(values)], (rows, values) => rows.whereNotIn(column as never, values))
   }
 
   orWhereNotIn<TSubTable extends TableDefinition>(column: ModelColumnName<TTable>, values: readonly unknown[] | SubqueryBuilder<TSubTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNotIn(column as never, this.normalizeWhereInValues(values)))
+    return this.cloneWithValues([this.normalizeWhereInValues(values)], (rows, values) => rows.orWhereNotIn(column as never, values))
   }
 
   whereBetween(
     column: ModelColumnName<TTable>,
     range: readonly [unknown, unknown],
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereBetween(column as never, range))
+    return this.cloneWithValues([range], (rows, range) => rows.whereBetween(column as never, range))
   }
 
   orWhereBetween(
     column: ModelColumnName<TTable>,
     range: readonly [unknown, unknown],
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereBetween(column as never, range))
+    return this.cloneWithValues([range], (rows, range) => rows.orWhereBetween(column as never, range))
   }
 
   whereNotBetween(
     column: ModelColumnName<TTable>,
     range: readonly [unknown, unknown],
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNotBetween(column as never, range))
+    return this.cloneWithValues([range], (rows, range) => rows.whereNotBetween(column as never, range))
   }
 
   orWhereNotBetween(
     column: ModelColumnName<TTable>,
     range: readonly [unknown, unknown],
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNotBetween(column as never, range))
+    return this.cloneWithValues([range], (rows, range) => rows.orWhereNotBetween(column as never, range))
   }
 
   whereBetweenColumns(column: ModelColumnName<TTable>, columns: readonly [ModelColumnName<TTable>, ModelColumnName<TTable>]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereBetweenColumns(column as never, columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereBetweenColumns(column as never, columns as never))
   }
 
   orWhereBetweenColumns(column: ModelColumnName<TTable>, columns: readonly [ModelColumnName<TTable>, ModelColumnName<TTable>]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereBetweenColumns(column as never, columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereBetweenColumns(column as never, columns as never))
   }
 
   whereNotBetweenColumns(column: ModelColumnName<TTable>, columns: readonly [ModelColumnName<TTable>, ModelColumnName<TTable>]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNotBetweenColumns(column as never, columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereNotBetweenColumns(column as never, columns as never))
   }
 
   orWhereNotBetweenColumns(column: ModelColumnName<TTable>, columns: readonly [ModelColumnName<TTable>, ModelColumnName<TTable>]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNotBetweenColumns(column as never, columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereNotBetweenColumns(column as never, columns as never))
   }
 
   whereValueBetween(value: unknown, columns: readonly [ModelColumnName<TTable>, ModelColumnName<TTable>]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereValueBetween(value, columns as never))
+    return this.cloneWithValues([value, columns], (rows, value, columns) => rows.whereValueBetween(value, columns as never))
   }
 
   orWhereValueBetween(value: unknown, columns: readonly [ModelColumnName<TTable>, ModelColumnName<TTable>]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereValueBetween(value, columns as never))
+    return this.cloneWithValues([value, columns], (rows, value, columns) => rows.orWhereValueBetween(value, columns as never))
   }
 
   whereValueNotBetween(value: unknown, columns: readonly [ModelColumnName<TTable>, ModelColumnName<TTable>]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereValueNotBetween(value, columns as never))
+    return this.cloneWithValues([value, columns], (rows, value, columns) => rows.whereValueNotBetween(value, columns as never))
   }
 
   orWhereValueNotBetween(value: unknown, columns: readonly [ModelColumnName<TTable>, ModelColumnName<TTable>]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereValueNotBetween(value, columns as never))
+    return this.cloneWithValues([value, columns], (rows, value, columns) => rows.orWhereValueNotBetween(value, columns as never))
   }
 
   wherePast(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.wherePast(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.wherePast(columns as never))
   }
 
   orWherePast(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWherePast(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWherePast(columns as never))
   }
 
   whereNowOrPast(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNowOrPast(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereNowOrPast(columns as never))
   }
 
   orWhereNowOrPast(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNowOrPast(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereNowOrPast(columns as never))
   }
 
   whereFuture(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereFuture(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereFuture(columns as never))
   }
 
   orWhereFuture(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereFuture(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereFuture(columns as never))
   }
 
   whereNowOrFuture(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNowOrFuture(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereNowOrFuture(columns as never))
   }
 
   orWhereNowOrFuture(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNowOrFuture(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereNowOrFuture(columns as never))
   }
 
   whereToday(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereToday(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereToday(columns as never))
   }
 
   orWhereToday(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereToday(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereToday(columns as never))
   }
 
   whereBeforeToday(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereBeforeToday(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereBeforeToday(columns as never))
   }
 
   orWhereBeforeToday(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereBeforeToday(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereBeforeToday(columns as never))
   }
 
   whereTodayOrBefore(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereTodayOrBefore(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereTodayOrBefore(columns as never))
   }
 
   orWhereTodayOrBefore(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereTodayOrBefore(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereTodayOrBefore(columns as never))
   }
 
   whereAfterToday(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereAfterToday(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereAfterToday(columns as never))
   }
 
   orWhereAfterToday(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereAfterToday(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereAfterToday(columns as never))
   }
 
   whereTodayOrAfter(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereTodayOrAfter(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.whereTodayOrAfter(columns as never))
   }
 
   orWhereTodayOrAfter(columns: ModelColumnName<TTable> | readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereTodayOrAfter(columns as never))
+    return this.cloneWithValues([columns], (rows, columns) => rows.orWhereTodayOrAfter(columns as never))
   }
 
   whereLike(column: ModelJsonColumnPath<TTable>, value: string, caseSensitive = false): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereLike(column as never, value, caseSensitive))
+    return this.clone(rows => rows.whereLike(column as never, value, caseSensitive))
   }
 
   orWhereLike(column: ModelJsonColumnPath<TTable>, value: string, caseSensitive = false): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereLike(column as never, value, caseSensitive))
+    return this.clone(rows => rows.orWhereLike(column as never, value, caseSensitive))
   }
 
   whereNotLike(column: ModelJsonColumnPath<TTable>, value: string, caseSensitive = false): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNotLike(column as never, value, caseSensitive))
+    return this.clone(rows => rows.whereNotLike(column as never, value, caseSensitive))
   }
 
   orWhereNotLike(column: ModelJsonColumnPath<TTable>, value: string, caseSensitive = false): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNotLike(column as never, value, caseSensitive))
+    return this.clone(rows => rows.orWhereNotLike(column as never, value, caseSensitive))
   }
 
   whereAny(columns: readonly ModelColumnName<TTable>[], operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereAny(columns as never, operator, value))
+    return this.cloneWithValues([columns, operator, value], (rows, columns, operator, value) => rows.whereAny(columns as never, operator, value))
   }
 
   orWhereAny(columns: readonly ModelColumnName<TTable>[], operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereAny(columns as never, operator, value))
+    return this.cloneWithValues([columns, operator, value], (rows, columns, operator, value) => rows.orWhereAny(columns as never, operator, value))
   }
 
   whereAll(columns: readonly ModelColumnName<TTable>[], operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereAll(columns as never, operator, value))
+    return this.cloneWithValues([columns, operator, value], (rows, columns, operator, value) => rows.whereAll(columns as never, operator, value))
   }
 
   orWhereAll(columns: readonly ModelColumnName<TTable>[], operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereAll(columns as never, operator, value))
+    return this.cloneWithValues([columns, operator, value], (rows, columns, operator, value) => rows.orWhereAll(columns as never, operator, value))
   }
 
   whereNone(columns: readonly ModelColumnName<TTable>[], operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereNone(columns as never, operator, value))
+    return this.cloneWithValues([columns, operator, value], (rows, columns, operator, value) => rows.whereNone(columns as never, operator, value))
   }
 
   orWhereNone(columns: readonly ModelColumnName<TTable>[], operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereNone(columns as never, operator, value))
+    return this.cloneWithValues([columns, operator, value], (rows, columns, operator, value) => rows.orWhereNone(columns as never, operator, value))
   }
 
   join<const TJoinedTable extends string>(
@@ -879,7 +877,7 @@ class ModelQueryBuilderBase<
     operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'like',
     rightColumn: ModelColumnReference<TTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables | JoinedTableName<TJoinedTable>> {
-    return this.clone(this.tableQuery.join(table, leftColumn as never, operator, rightColumn as never))
+    return this.clone(rows => rows.join(table, leftColumn as never, operator, rightColumn as never))
   }
 
   leftJoin<const TJoinedTable extends string>(
@@ -888,7 +886,7 @@ class ModelQueryBuilderBase<
     operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'like',
     rightColumn: ModelColumnReference<TTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables | JoinedTableName<TJoinedTable>> {
-    return this.clone(this.tableQuery.leftJoin(table, leftColumn as never, operator, rightColumn as never))
+    return this.clone(rows => rows.leftJoin(table, leftColumn as never, operator, rightColumn as never))
   }
 
   rightJoin<const TJoinedTable extends string>(
@@ -897,11 +895,11 @@ class ModelQueryBuilderBase<
     operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'like',
     rightColumn: ModelColumnReference<TTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables | JoinedTableName<TJoinedTable>> {
-    return this.clone(this.tableQuery.rightJoin(table, leftColumn as never, operator, rightColumn as never))
+    return this.clone(rows => rows.rightJoin(table, leftColumn as never, operator, rightColumn as never))
   }
 
   crossJoin<const TJoinedTable extends string>(table: TJoinedTable): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables | JoinedTableName<TJoinedTable>> {
-    return this.clone(this.tableQuery.crossJoin(table))
+    return this.clone(rows => rows.crossJoin(table))
   }
 
   joinSub<TSubTable extends TableDefinition, const TJoinedTable extends string>(
@@ -911,7 +909,7 @@ class ModelQueryBuilderBase<
     operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'like',
     rightColumn: ModelColumnReference<TTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables | TJoinedTable> {
-    return this.clone(this.tableQuery.joinSub(this.normalizeExistsSubquery(query), alias, leftColumn as never, operator, rightColumn as never))
+    return this.clone(rows => rows.joinSub(this.normalizeExistsSubquery(query), alias, leftColumn as never, operator, rightColumn as never))
   }
 
   leftJoinSub<TSubTable extends TableDefinition, const TJoinedTable extends string>(
@@ -921,7 +919,7 @@ class ModelQueryBuilderBase<
     operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'like',
     rightColumn: ModelColumnReference<TTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables | TJoinedTable> {
-    return this.clone(this.tableQuery.leftJoinSub(this.normalizeExistsSubquery(query), alias, leftColumn as never, operator, rightColumn as never))
+    return this.clone(rows => rows.leftJoinSub(this.normalizeExistsSubquery(query), alias, leftColumn as never, operator, rightColumn as never))
   }
 
   rightJoinSub<TSubTable extends TableDefinition, const TJoinedTable extends string>(
@@ -931,180 +929,175 @@ class ModelQueryBuilderBase<
     operator: '!=' | '=' | '>' | '>=' | '<' | '<=' | 'like',
     rightColumn: ModelColumnReference<TTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables | TJoinedTable> {
-    return this.clone(this.tableQuery.rightJoinSub(this.normalizeExistsSubquery(query), alias, leftColumn as never, operator, rightColumn as never))
+    return this.clone(rows => rows.rightJoinSub(this.normalizeExistsSubquery(query), alias, leftColumn as never, operator, rightColumn as never))
   }
 
   joinLateral<TSubTable extends TableDefinition, const TJoinedTable extends string>(
     query: SubqueryBuilder<TSubTable>,
     alias: TJoinedTable,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables | TJoinedTable> {
-    return this.clone(this.tableQuery.joinLateral(this.normalizeExistsSubquery(query), alias))
+    return this.clone(rows => rows.joinLateral(this.normalizeExistsSubquery(query), alias))
   }
 
   leftJoinLateral<TSubTable extends TableDefinition, const TJoinedTable extends string>(
     query: SubqueryBuilder<TSubTable>,
     alias: TJoinedTable,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables | TJoinedTable> {
-    return this.clone(this.tableQuery.leftJoinLateral(this.normalizeExistsSubquery(query), alias))
+    return this.clone(rows => rows.leftJoinLateral(this.normalizeExistsSubquery(query), alias))
   }
 
   union<TSubTable extends TableDefinition>(
     query: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
     if (this.#ownerRelation) throw new RelationError('Changing the relationship source would discard its owner constraint.')
-    return this.clone(this.tableQuery.union(this.normalizeExistsSubquery(query)))
+    return this.clone(rows => rows.union(this.normalizeExistsSubquery(query)))
   }
 
   unionAll<TSubTable extends TableDefinition>(
     query: SubqueryBuilder<TSubTable>,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
     if (this.#ownerRelation) throw new RelationError('Changing the relationship source would discard its owner constraint.')
-    return this.clone(this.tableQuery.unionAll(this.normalizeExistsSubquery(query)))
+    return this.clone(rows => rows.unionAll(this.normalizeExistsSubquery(query)))
   }
 
   groupBy(...columns: readonly ModelColumnName<TTable>[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    const tableQuery = this.tableQuery as TableQueryBuilder<TTable, Record<string, unknown>> & {
-      groupBy: (...args: readonly string[]) => TableQueryBuilder<TTable, Record<string, unknown>>
-    }
-    return this.clone(
-      tableQuery.groupBy(...columns),
-    )
+    return this.clone(rows => rows.groupBy(...columns))
   }
 
   having(expression: string, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.having(expression, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.having(expression, operator, value))
   }
 
   havingBetween(expression: string, range: readonly [unknown, unknown]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.havingBetween(expression, range))
+    return this.cloneWithValues([range], (rows, range) => rows.havingBetween(expression, range))
   }
 
   orHaving(expression: string, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orHaving(expression, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.orHaving(expression, operator, value))
   }
 
   orHavingBetween(expression: string, range: readonly [unknown, unknown]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orHavingBetween(expression, range))
+    return this.cloneWithValues([range], (rows, range) => rows.orHavingBetween(expression, range))
   }
 
   havingNotBetween(expression: string, range: readonly [unknown, unknown]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.havingNotBetween(expression, range))
+    return this.cloneWithValues([range], (rows, range) => rows.havingNotBetween(expression, range))
   }
 
   orHavingNotBetween(expression: string, range: readonly [unknown, unknown]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orHavingNotBetween(expression, range))
+    return this.cloneWithValues([range], (rows, range) => rows.orHavingNotBetween(expression, range))
   }
 
   havingNull(expressions: string | readonly string[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.havingNull(expressions))
+    return this.cloneWithValues([expressions], (rows, expressions) => rows.havingNull(expressions))
   }
 
   orHavingNull(expressions: string | readonly string[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orHavingNull(expressions))
+    return this.cloneWithValues([expressions], (rows, expressions) => rows.orHavingNull(expressions))
   }
 
   havingNotNull(expressions: string | readonly string[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.havingNotNull(expressions))
+    return this.cloneWithValues([expressions], (rows, expressions) => rows.havingNotNull(expressions))
   }
 
   orHavingNotNull(expressions: string | readonly string[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orHavingNotNull(expressions))
+    return this.cloneWithValues([expressions], (rows, expressions) => rows.orHavingNotNull(expressions))
   }
 
   unsafeWhere(sql: string, bindings: readonly unknown[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.unsafeWhere(sql, bindings))
+    return this.cloneWithValues([bindings], (rows, bindings) => rows.unsafeWhere(sql, bindings))
   }
 
   orUnsafeWhere(sql: string, bindings: readonly unknown[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orUnsafeWhere(sql, bindings))
+    return this.cloneWithValues([bindings], (rows, bindings) => rows.orUnsafeWhere(sql, bindings))
   }
 
   whereDate(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereDate(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.whereDate(column as never, operator, value))
   }
 
   orWhereDate(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereDate(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.orWhereDate(column as never, operator, value))
   }
 
   whereMonth(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereMonth(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.whereMonth(column as never, operator, value))
   }
 
   orWhereMonth(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereMonth(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.orWhereMonth(column as never, operator, value))
   }
 
   whereDay(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereDay(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.whereDay(column as never, operator, value))
   }
 
   orWhereDay(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereDay(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.orWhereDay(column as never, operator, value))
   }
 
   whereYear(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereYear(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.whereYear(column as never, operator, value))
   }
 
   orWhereYear(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereYear(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.orWhereYear(column as never, operator, value))
   }
 
   whereTime(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereTime(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.whereTime(column as never, operator, value))
   }
 
   orWhereTime(column: ModelColumnName<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereTime(column as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.orWhereTime(column as never, operator, value))
   }
 
   whereJson(columnPath: ModelJsonColumnPath<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereJson(columnPath as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.whereJson(columnPath as never, operator, value))
   }
 
   orWhereJson(columnPath: ModelJsonColumnPath<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereJson(columnPath as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.orWhereJson(columnPath as never, operator, value))
   }
 
   whereJsonContains(columnPath: ModelJsonColumnPath<TTable>, value: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereJsonContains(columnPath as never, value))
+    return this.cloneWithValues([value], (rows, value) => rows.whereJsonContains(columnPath as never, value))
   }
 
   orWhereJsonContains(columnPath: ModelJsonColumnPath<TTable>, value: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereJsonContains(columnPath as never, value))
+    return this.cloneWithValues([value], (rows, value) => rows.orWhereJsonContains(columnPath as never, value))
   }
 
   whereJsonDoesntContain(columnPath: ModelJsonColumnPath<TTable>, value: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereJsonDoesntContain(columnPath as never, value))
+    return this.cloneWithValues([value], (rows, value) => rows.whereJsonDoesntContain(columnPath as never, value))
   }
 
   orWhereJsonDoesntContain(columnPath: ModelJsonColumnPath<TTable>, value: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereJsonDoesntContain(columnPath as never, value))
+    return this.cloneWithValues([value], (rows, value) => rows.orWhereJsonDoesntContain(columnPath as never, value))
   }
 
   whereJsonContainsKey(columnPath: ModelJsonColumnPath<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereJsonContainsKey(columnPath as never))
+    return this.clone(rows => rows.whereJsonContainsKey(columnPath as never))
   }
 
   orWhereJsonContainsKey(columnPath: ModelJsonColumnPath<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereJsonContainsKey(columnPath as never))
+    return this.clone(rows => rows.orWhereJsonContainsKey(columnPath as never))
   }
 
   whereJsonDoesntContainKey(columnPath: ModelJsonColumnPath<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereJsonDoesntContainKey(columnPath as never))
+    return this.clone(rows => rows.whereJsonDoesntContainKey(columnPath as never))
   }
 
   orWhereJsonDoesntContainKey(columnPath: ModelJsonColumnPath<TTable>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereJsonDoesntContainKey(columnPath as never))
+    return this.clone(rows => rows.orWhereJsonDoesntContainKey(columnPath as never))
   }
 
   whereJsonLength(columnPath: ModelJsonColumnPath<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereJsonLength(columnPath as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.whereJsonLength(columnPath as never, operator, value))
   }
 
   orWhereJsonLength(columnPath: ModelJsonColumnPath<TTable>, operator: unknown, value?: unknown): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereJsonLength(columnPath as never, operator, value))
+    return this.cloneWithValues([operator, value], (rows, operator, value) => rows.orWhereJsonLength(columnPath as never, operator, value))
   }
 
   whereFullText(
@@ -1112,7 +1105,7 @@ class ModelQueryBuilderBase<
     value: string,
     options: { mode?: 'natural' | 'boolean' } = {},
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereFullText(columns as never, value, options))
+    return this.cloneWithValues([columns, options], (rows, columns, options) => rows.whereFullText(columns as never, value, options))
   }
 
   orWhereFullText(
@@ -1120,7 +1113,7 @@ class ModelQueryBuilderBase<
     value: string,
     options: { mode?: 'natural' | 'boolean' } = {},
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereFullText(columns as never, value, options))
+    return this.cloneWithValues([columns, options], (rows, columns, options) => rows.orWhereFullText(columns as never, value, options))
   }
 
   whereVectorSimilarTo(
@@ -1128,7 +1121,7 @@ class ModelQueryBuilderBase<
     vector: readonly number[],
     minSimilarity = 0,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.whereVectorSimilarTo(column as never, vector, minSimilarity))
+    return this.cloneWithValues([vector], (rows, vector) => rows.whereVectorSimilarTo(column as never, vector, minSimilarity))
   }
 
   orWhereVectorSimilarTo(
@@ -1136,11 +1129,11 @@ class ModelQueryBuilderBase<
     vector: readonly number[],
     minSimilarity = 0,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.orWhereVectorSimilarTo(column as never, vector, minSimilarity))
+    return this.cloneWithValues([vector], (rows, vector) => rows.orWhereVectorSimilarTo(column as never, vector, minSimilarity))
   }
 
   unsafeOrderBy(sql: string, bindings: readonly unknown[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.unsafeOrderBy(sql, bindings))
+    return this.cloneWithValues([bindings], (rows, bindings) => rows.unsafeOrderBy(sql, bindings))
   }
 
   with<TPaths extends readonly ModelRelationPath<TRelations>[]>(...relations: TPaths): ModelQueryBuilder<TTable, TRelations, TLoaded & ResolveEagerLoads<TRelations, TPaths>, TScopes, TJoinedTables>
@@ -1154,7 +1147,11 @@ class ModelQueryBuilderBase<
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- return type varies per overload
   ): ModelQueryBuilder<TTable, TRelations, any, TScopes, TJoinedTables> {
     const specs = this.normalizeEagerLoads(first, second, rest)
-    return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
+    return this.#withEagerLoadSpecs(specs)
+  }
+
+  #withEagerLoadSpecs(specs: readonly EagerLoad[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    return this.#remember(new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
       this.repository,
       this.tableQuery,
       this.mergeEagerLoads(specs),
@@ -1164,7 +1161,7 @@ class ModelQueryBuilderBase<
       this.scopePredicates,
       this.softDeleteMode,
       this.#ownerRelation,
-    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>, query => query.#withEagerLoadSpecs(specs))
   }
 
   has(relation: ModelRelationPath<TRelations>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
@@ -1450,7 +1447,7 @@ class ModelQueryBuilderBase<
   cache(
     config: QueryCacheTtlInput | QueryCacheConfig,
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery.cache(config))
+    return this.cloneWithValues([config], (rows, config) => rows.cache(config))
   }
 
   async get(): Promise<
@@ -1792,7 +1789,7 @@ class ModelQueryBuilderBase<
   async pluck<TColumn extends ModelAttributeKey<TTable>>(column: TColumn): Promise<Array<ModelRecord<TTable>[TColumn]>> {
     const plan = this.tableQuery.getPlan()
     const query = plan.distinct && plan.selections.length === 0
-      ? this.clone(this.tableQuery.select(column))
+      ? this.clone(rows => rows.select(column))
       : this
     const collection = await query.get()
     const result = collection.map(entity => entity.get(column)) as Array<ModelRecord<TTable>[TColumn]>
@@ -2048,15 +2045,15 @@ class ModelQueryBuilderBase<
   }
 
   withTrashed(): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery, 'with')
+    return this.clone(rows => rows, 'with')
   }
 
   onlyTrashed(): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery, 'only')
+    return this.clone(rows => rows, 'only')
   }
 
   withoutTrashed(): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.clone(this.tableQuery, 'without')
+    return this.clone(rows => rows, 'without')
   }
 
   async restore(): Promise<number> {
@@ -2083,18 +2080,56 @@ class ModelQueryBuilderBase<
     return result instanceof ModelQueryBuilderBase ? result as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> : this.asScopedBuilder()
   }
 
-  private clone(tableQuery: TableQueryBuilder<TTable, Record<string, unknown>>, softDeleteMode = this.softDeleteMode): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
+  private cloneWithValues<const TValues extends readonly unknown[]>(
+    values: TValues,
+    transform: (table: TableQueryBuilder<TTable, Record<string, unknown>>, ...values: TValues) => TableQueryBuilder<TTable, Record<string, unknown>>,
+  ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    const snapshot = this.#captureReplayValues || this.#rebuildWithoutScopes ? snapshotAttributes({ values }).values : values
+    return this.clone(rows => transform(rows, ...snapshot))
+  }
+
+  private clone(transform: (table: TableQueryBuilder<TTable, Record<string, unknown>>) => TableQueryBuilder<TTable, Record<string, unknown>>, softDeleteMode?: 'with' | 'without' | 'only'): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    const query = new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
       this.repository,
-      tableQuery,
+      transform(this.tableQuery),
       this.eagerLoads,
       this.relationFilters,
       this.aggregateLoads,
       this.queryCasts,
       this.scopePredicates,
-      softDeleteMode,
+      softDeleteMode ?? this.softDeleteMode,
       this.#ownerRelation,
     ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    const previousAlias = this.tableQuery.getPlan().source.alias
+    return this.#remember(query, previous => previous.clone(rows => {
+      const transformed = transform(rows)
+      return previousAlias && previousAlias !== rows.getPlan().source.alias
+        ? requalifyTableSource(transformed, previousAlias)
+        : transformed
+    }, softDeleteMode))
+  }
+
+  #remember(
+    query: ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>,
+    operation: (previous: ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>) => ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>,
+  ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    query.#captureReplayValues = this.#captureReplayValues
+    query.#globalScopeNames = this.#globalScopeNames
+    const rebuild = this.#rebuildWithoutScopes
+    if (rebuild) {
+      query.#rebuildWithoutScopes = names => operation(rebuild(names))
+    }
+    return query
+  }
+
+  [applyNamedGlobalScope](name: string, scope: (query: ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>) => ModelQueryBuilder<TTable, TRelations, TLoaded>): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
+    const query = this.applyGlobalScope(scope)
+    query.#globalScopeNames = new Set([...this.#globalScopeNames ?? [], name])
+    query.#rebuildWithoutScopes = names => {
+      const previous = this.#rebuildWithoutScopes?.(names) ?? this.asScopedBuilder()
+      return names.has(name) ? previous : previous[applyNamedGlobalScope](name, scope)
+    }
+    return query
   }
 
   private normalizeWhereInValues<TSubTable extends TableDefinition>(
@@ -2112,17 +2147,16 @@ class ModelQueryBuilderBase<
   }
 
   private withRelationFilter(filter: RelationFilter): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
-      this.repository,
-      this.repository.applyRelationExistenceFilter(this.tableQuery, filter),
-      this.eagerLoads,
-      Object.freeze([...this.relationFilters, filter]),
-      this.aggregateLoads,
-      this.queryCasts,
-      this.scopePredicates,
-      this.softDeleteMode,
-      this.#ownerRelation,
-    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    const constraint = filter.constraint
+    const applied = this.repository.applyRelationExistenceFilter(this.tableQuery.withPredicates([]), {
+      ...filter,
+      constraint: constraint && (query => {
+        query.#captureReplayValues = true
+        return constraint(query)
+      }),
+    })
+    const predicates = applied.getPlan().predicates
+    return this.clone(rows => this.replayNestedPredicates(rows, predicates))
   }
 
   private withAggregateLoads(specs: readonly ModelAggregateLoad[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
@@ -2134,7 +2168,7 @@ class ModelQueryBuilderBase<
       merged.set(key, load)
     }
 
-    return new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
+    return this.#remember(new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
       this.repository,
       this.tableQuery,
       this.eagerLoads,
@@ -2144,7 +2178,7 @@ class ModelQueryBuilderBase<
       this.scopePredicates,
       this.softDeleteMode,
       this.#ownerRelation,
-    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>
+    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>, query => query.withAggregateLoads(specs))
   }
 
   private normalizeEagerLoads(
@@ -2501,7 +2535,7 @@ class ModelQueryBuilderBase<
     if (joined) return { query: this.getTableQueryBuilder(), column }
     this.assertModelRowSelections()
     const projected = this.tableQuery.addSelect(...selections as never[]) as TableQueryBuilder<TTable, Record<string, unknown>>
-    return { query: this.clone(cache ? projected.cache(cache) : projected), column: key }
+    return { query: this.clone(() => cache ? projected.cache(cache) : projected), column: key }
   }
 
   private extractNumericValues(
