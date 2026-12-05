@@ -278,12 +278,13 @@ class ModelQueryBuilderBase<
   }
 
   [bindOwnerRelation](
-    bind: (table: TableQueryBuilder<TTable, Record<string, unknown>>) => TableQueryBuilder<TTable, Record<string, unknown>>,
+    bind: (table: TableQueryBuilder<TTable, Record<string, unknown>>, excludedGlobalScopes: readonly string[]) => TableQueryBuilder<TTable, Record<string, unknown>>,
     projection: OwnerRelationProjection = { selections: [] },
   ): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
     if (this.tableQuery.getPlan().unions.length) throw new RelationError('An owner relationship cannot include an unscoped union.')
     const predicates = this.tableQuery.getPlan().predicates
-    const table = bind(this.tableQuery.withPredicates([]))
+    const excludedGlobalScopes = Object.keys(this.repository.definition.globalScopes).filter(name => !this.#globalScopeNames?.has(name))
+    const table = bind(this.tableQuery.withPredicates([]), excludedGlobalScopes)
     const ownerPredicates = table.getPlan().predicates
     return this.#remember(new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
       this.repository,
@@ -2146,17 +2147,16 @@ class ModelQueryBuilderBase<
   }
 
   private withRelationFilter(filter: RelationFilter): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {
-    return this.#remember(new ModelQueryBuilderBase<TTable, TRelations, TLoaded, TScopes, TJoinedTables>(
-      this.repository,
-      this.repository.applyRelationExistenceFilter(this.tableQuery, filter),
-      this.eagerLoads,
-      Object.freeze([...this.relationFilters, filter]),
-      this.aggregateLoads,
-      this.queryCasts,
-      this.scopePredicates,
-      this.softDeleteMode,
-      this.#ownerRelation,
-    ) as ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables>, query => query.withRelationFilter(filter))
+    const constraint = filter.constraint
+    const applied = this.repository.applyRelationExistenceFilter(this.tableQuery.withPredicates([]), {
+      ...filter,
+      constraint: constraint && (query => {
+        query.#captureReplayValues = true
+        return constraint(query)
+      }),
+    })
+    const predicates = applied.getPlan().predicates
+    return this.clone(rows => this.replayNestedPredicates(rows, predicates))
   }
 
   private withAggregateLoads(specs: readonly ModelAggregateLoad[]): ModelQueryBuilder<TTable, TRelations, TLoaded, TScopes, TJoinedTables> {

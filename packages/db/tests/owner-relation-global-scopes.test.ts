@@ -111,8 +111,8 @@ const relationCases = [
   { name: 'morphs', selective: [1, 2], all: [1, 2, 6] },
   { name: 'morph', selective: [1, 2], all: [1, 2, 6] },
   { name: 'belongs', selective: [1], all: [1] },
-  { name: 'latest', selective: [1], all: [1] },
-  { name: 'latestMorph', selective: [1], all: [1] },
+  { name: 'latest', selective: [7], all: [7] },
+  { name: 'latestMorph', selective: [7], all: [7] },
   { name: 'through', selective: [1, 2, 5], all: [1, 2, 5, 6] },
   { name: 'oneThrough', selective: [1, 2, 5], all: [1, 2, 5, 6] },
   { name: 'linked', selective: [1, 2, 5], all: [1, 2, 5, 6] },
@@ -138,7 +138,7 @@ it.each(relationCases)('keeps fixed-owner constraints and user predicates when r
   expect(await original.offset(1).limit(1).withoutGlobalScope('active').pluck('id')).toEqual(selective.slice(1, 2))
   const orQuery = (await holoRuntimeInternals.relationQuery(owner, name))
     .where('tenant', 'one').where(query => query.where('id', 1).orWhere('id', 3)).withoutGlobalScopes()
-  expect(await orQuery.pluck('id')).toEqual([1])
+  expect(await orQuery.pluck('id')).toEqual(name === 'latest' || name === 'latestMorph' ? [] : [1])
   expect(() => removed.union(removed)).toThrow(/owner constraint/)
   expect(() => removed.unionAll(removed)).toThrow(/owner constraint/)
   expect(() => removed.from('relation_scope_rows')).toThrow(/owner constraint/)

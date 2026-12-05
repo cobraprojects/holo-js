@@ -178,3 +178,40 @@ it('rebinds explicit source aliases during scope removal while preserving joined
     .select('scoped.id').orderBy('scoped.id')
   expect(await query.withoutGlobalScope('aliased').pluck('id')).toEqual(['active', 'inactive'])
 })
+
+it('retains captured relationship filters when removing a parent scope', async () => {
+  const { db, schema, table } = await openDatabase('sqlite')
+  const profiles = defineGeneratedTable('captured_scope_profiles', {
+    id: column.integer().primaryKey(), ownerId: column.integer(), settings: column.json(),
+  })
+  await schema.createTable(profiles.tableName, table => {
+    table.integer('id').primaryKey()
+    table.integer('ownerId')
+    table.json('settings')
+  })
+  await db.table(table).insert([{ id: 1, name: 'Ada', active: true }, { id: 2, name: 'Grace', active: true }])
+  await db.table(profiles).insert([
+    { id: 1, ownerId: 1, settings: { name: 'Ada' } },
+    { id: 2, ownerId: 2, settings: { name: 'Grace' } },
+  ])
+  const Profile = defineModel(profiles, { timestamps: false })
+  const Owner = defineModel(table, {
+    timestamps: false,
+    globalScopes: {
+      active: query => query.where('active', true),
+      aliased: query => query.from(`${table.tableName} as scoped`),
+    },
+    relations: { profiles: hasMany(() => Profile, 'ownerId') },
+  })
+  const filter = { name: 'Ada' }
+  let calls = 0
+  const query = Owner.whereHas('profiles', query => {
+    calls += 1
+    return query.whereJsonContains('settings', filter)
+  })
+  expect(await query.pluck('id')).toEqual([1])
+  filter.name = 'Grace'
+  expect(await query.withoutGlobalScope('active').pluck('id')).toEqual([1])
+  expect(await query.withoutGlobalScopes().withoutGlobalScope('active').pluck('id')).toEqual([1])
+  expect(calls).toBe(1)
+})

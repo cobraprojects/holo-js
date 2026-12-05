@@ -826,8 +826,11 @@ export class ModelRepository<
     related: ModelRepository,
     alias: string,
     constraint?: RelationConstraint,
+    excludedGlobalScopes: readonly string[] = [],
   ): TableQueryBuilder<TableDefinition, Record<string, unknown>> {
-    const scoped = withoutRowLock(this.applyRelationConstraint(relation, related, constraint, alias).getTableQueryBuilder().reorder().limit().offset())
+    const query = this.applyRelationConstraint(relation, related, constraint, alias)
+    const included = excludedGlobalScopes.length ? query.withoutGlobalScopes(excludedGlobalScopes) : query
+    const scoped = withoutRowLock(included.getTableQueryBuilder().reorder().limit().offset())
     const previousAlias = scoped.getPlan().source.alias
     const constrained = previousAlias === alias
       ? requalifyTableSource(scoped)
@@ -1808,12 +1811,12 @@ export class ModelRepository<
 
     const column = relation.kind === 'belongsTo' ? relation.ownerKey : 'morphIdColumn' in relation ? relation.morphIdColumn : relation.foreignKey
     const definition = ownEntry(relatedTable.columns, column)
-    return query[bindOwnerRelation](rows => {
+    return query[bindOwnerRelation]((rows, excludedGlobalScopes) => {
       let scoped = forOwner(rows, qualified(rows, column), definition)
       if ('morphTypeColumn' in relation) scoped = scoped.where(qualified(rows, relation.morphTypeColumn), this.getMorphTypeValue())
       if (relation.kind === 'hasOneOfMany' || relation.kind === 'morphOneOfMany') {
         const peersAlias = '__holo_one_of_many'
-        const peers = forOwner(this.createOneOfManyPeers(relation, related, peersAlias), `${peersAlias}.${column}`, definition)
+        const peers = forOwner(this.createOneOfManyPeers(relation, related, peersAlias, undefined, excludedGlobalScopes), `${peersAlias}.${column}`, definition)
         scoped = scoped.whereSub(qualified(rows, related.definition.primaryKey), '=', this.oneOfManyWinner(relation, related, peersAlias, peers))
       }
       return scoped
