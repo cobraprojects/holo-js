@@ -89,7 +89,7 @@ function requalifyPlan(plan: SelectQueryPlan, target: Target, enclosing: readonl
 }
 
 export function requalifyAliasedSource(plan: SelectQueryPlan, fold: NameFolding | undefined, previousAlias?: string): SelectQueryPlan {
-  const alias = plan.source.alias
+  const alias = plan.source.alias ?? (previousAlias === undefined ? undefined : plan.source.tableName)
   if (alias === undefined) return plan
   const tableName = plan.source.tableName
   const source: Binding = { name: tableName, aliased: false }

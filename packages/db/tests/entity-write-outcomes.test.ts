@@ -117,3 +117,37 @@ it('rejects a database-suppressed update when the scoped row does not hold the r
   expect(entity.getDirty()).toEqual({ name: 'Updated' })
   expect(events).toEqual(['saving', 'updating'])
 })
+
+it.each(['plain', 'qualified'] as const)('accepts a zero-row update when a %s nested JSON object already matches storage', async qualification => {
+  const { db, table } = await openDatabase('sqlite')
+  const Row = defineModel(table, { timestamps: false, fillable: ['id', 'name', 'settings'] })
+  const entity = await Row.create({ id: 1, name: 'Original', settings: { profile: { name: 'Ada' } } })
+  await db.executeCompiled({ sql: `CREATE TRIGGER ignore_settings_update BEFORE UPDATE OF settings ON ${table.tableName} BEGIN SELECT RAISE(IGNORE); END`, source: 'schema' })
+  const path = qualification === 'qualified' ? `${table.tableName}.settings->profile` : 'settings->profile'
+  entity.forceFill({ [path]: { name: 'Ada' } })
+  await entity.save()
+  expect(entity.getDirty()).toEqual({})
+  expect((await Row.findOrFail(1)).get('settings')).toEqual({ profile: { name: 'Ada' } })
+})
+
+it.each([
+  { stored: ['Ada', 'Grace'], requested: ['Ada', 'Grace'], matches: true },
+  { stored: ['Ada', 'Grace'], requested: ['Ada'], matches: false },
+  { stored: { name: 'Ada', role: 'admin' }, requested: { name: 'Ada' }, matches: false },
+  { stored: { joined: '2026-01-01T00:00:00.000Z' }, requested: { joined: new Date('2026-01-01') }, matches: true },
+])('requires an exact nested JSON match after a zero-row update: $requested', async ({ stored, requested, matches }) => {
+  const { db, table } = await openDatabase('sqlite')
+  const Row = defineModel(table, { timestamps: false, fillable: ['id', 'name', 'settings'] })
+  const entity = await Row.create({ id: 1, name: 'Original', settings: { profile: stored } })
+  await db.executeCompiled({ sql: `CREATE TRIGGER ignore_settings_update BEFORE UPDATE OF settings ON ${table.tableName} BEGIN SELECT RAISE(IGNORE); END`, source: 'schema' })
+  const path = ['settings', 'profile'].join('->')
+  entity.forceFill({ [path]: requested })
+  if (matches) {
+    await entity.save()
+    expect(entity.getDirty()).toEqual({})
+  } else {
+    await expect(entity.save()).rejects.toBeInstanceOf(ModelNotFoundException)
+    expect(entity.getDirty()).toEqual({ [path]: requested })
+  }
+  expect((await Row.findOrFail(1)).get('settings')).toEqual({ profile: stored })
+})

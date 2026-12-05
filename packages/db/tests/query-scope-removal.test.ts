@@ -101,3 +101,52 @@ it('preserves soft-delete modes for missing names and the existing ordinary all-
   expect(await restricted.onlyTrashed().withoutGlobalScopes(['missing']).pluck('id')).toEqual(['deleted'])
   expect(await restricted.withoutGlobalScopes().pluck('id')).toEqual(['active', 'deleted', 'inactive'])
 })
+
+it.each([
+  { excluded: 'active', expected: ['foreign', 'inactive', 'tenant'] },
+  { excluded: ['active', 'foreign'], expected: ['inactive', 'tenant'] },
+])('preserves excluded keys after removing an aliasing scope: $excluded', async ({ excluded, expected }) => {
+  const { rows } = await fixture(false)
+  const Row = defineModel(rows, {
+    softDeletes: true,
+    globalScopes: { aliased: query => query.from(`${rows.tableName} as scoped`) },
+  })
+  const query = Row.query().whereKeyNot(excluded).withoutGlobalScope('aliased').orderBy('id')
+  expect(await query.pluck('id')).toEqual(expected)
+})
+
+it.each([
+  { group: 'where', expected: ['foreign', 'inactive', 'tenant'] },
+  { group: 'orWhere', expected: ['foreign', 'inactive', 'tenant'] },
+  { group: 'whereNot', expected: ['active'] },
+  { group: 'orWhereNot', expected: ['active'] },
+] as const)('preserves grouped excluded keys after removing an aliasing scope: $group', async ({ group, expected }) => {
+  const { rows } = await fixture(false)
+  const Row = defineModel(rows, {
+    softDeletes: true,
+    globalScopes: { aliased: query => query.from(`${rows.tableName} as scoped`) },
+  })
+  const query = Row.query()[group](query => query.whereKeyNot('active')).withoutGlobalScope('aliased').orderBy('id')
+  expect(await query.pluck('id')).toEqual([...expected])
+})
+
+it('retains excluded keys when the caller changes the original array before scope removal', async () => {
+  const { Row } = await fixture(true)
+  const excluded = ['active']
+  const query = Row.query().whereKeyNot(excluded).orderBy('id')
+  excluded.push('foreign')
+  expect(await query.withoutGlobalScope('active').pluck('id')).toEqual(['foreign', 'inactive', 'tenant'])
+})
+
+it('rebinds grouped excluded keys to an unaliased schema-qualified table', async () => {
+  const { rows } = await fixture(false)
+  const qualified = defineGeneratedTable(`main.${rows.tableName}`, {
+    id: column.string().primaryKey(), deleted_at: column.timestamp().nullable(),
+  })
+  const Row = defineModel(qualified, {
+    softDeletes: true,
+    globalScopes: { aliased: query => query.from(`${qualified.tableName} as scoped`) },
+  })
+  const query = Row.query().where(query => query.whereKeyNot('active')).withoutGlobalScope('aliased').orderBy('id')
+  expect(await query.pluck('id')).toEqual(['foreign', 'inactive', 'tenant'])
+})
