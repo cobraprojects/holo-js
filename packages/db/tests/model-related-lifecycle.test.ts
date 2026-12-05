@@ -1,13 +1,13 @@
 import { createSQLiteAdapter } from '@holo-js/db-sqlite'
 import { beforeEach, expect, it, onTestFinished } from 'vitest'
-import { ModelNotFoundException, belongsTo, column, configureDB, createConnectionManager, createDatabase, createDialect, defineGeneratedTable, defineModel, hasOne, morphOne, resetDB } from '../src'
+import { ModelNotFoundException, ModelRepository, SecurityError, belongsTo, column, configureDB, createConnectionManager, createDatabase, createDialect, defineGeneratedTable, defineModel, hasOne, morphOne, resetDB } from '../src'
 import { createTestTable } from './support/schema'
 
 beforeEach(() => resetDB())
 
 const relationKinds = ['hasOne', 'belongsTo', 'morphOne'] as const
 
-async function setup(kind: typeof relationKinds[number]) {
+async function setup(kind: typeof relationKinds[number], scoped = false) {
   const adapter = createSQLiteAdapter({ filename: ':memory:' })
   onTestFinished(() => adapter.disconnect())
   const db = createDatabase({ adapter, dialect: createDialect('sqlite') })
@@ -22,6 +22,7 @@ async function setup(kind: typeof relationKinds[number]) {
   let failAfterSave = false
   const Profile = defineModel(profiles, {
     timestamps: false, fillable: ['id', 'name'], observers: [{ creating() { lifecycle.push('declared') } }],
+    globalScopes: scoped ? { tenant: query => query.where('tenantId', 1) } : {},
   })
   const SpecializedProfile = defineModel(profiles, {
     timestamps: false,
@@ -104,15 +105,15 @@ it.each(['table', 'name', 'connection', 'context'] as const)('rejects a related 
   await createTestTable(other, profiles)
   configureDB(createConnectionManager({ defaultConnection: 'default', connections: { default: db, other } }))
   const lifecycle: string[] = []
-  const OtherProfile = defineModel(mismatch === 'table' ? defineGeneratedTable('other_profiles', profiles.columns) : profiles, {
-    name: mismatch === 'name' || mismatch === 'table' ? 'OtherProfile' : Profile.definition.name,
+  const definition = {
+    ...Profile.definition,
+    table: mismatch === 'table' ? defineGeneratedTable('other_profiles', profiles.columns) : profiles,
+    name: mismatch === 'name' ? 'OtherProfile' : Profile.definition.name,
     connectionName: mismatch === 'connection' ? 'other' : 'default',
-    timestamps: false,
-    fillable: ['id', 'name'],
     observers: [{ creating() { lifecycle.push('incompatible') } }],
-  })
+  }
   const connection = mismatch === 'context' || mismatch === 'connection' ? other : db
-  const profile = connection.model(OtherProfile).make({ id: 'profile', name: 'Ada' })
+  const profile = connection.model(definition).make({ id: 'profile', name: 'Ada' })
   await expect(owner.saveRelated('profile', profile)).rejects.toThrow('expects related model')
   expect(lifecycle).toEqual([])
   expect(profile.get('ownerId')).toBeUndefined()
@@ -138,4 +139,34 @@ it('retains the supplied model tenant scope on relationship updates', async () =
   await owner.saveRelated('profile', allowed)
   await expect(owner.saveRelated('profile', blocked)).rejects.toBeInstanceOf(ModelNotFoundException)
   expect(await db.table(profiles).orderBy('id').pluck('name')).toEqual(['Updated', 'Blocked'])
+})
+
+it.each(relationKinds.flatMap(kind => ['missing', 'replaced'].map(scope => ({ kind, scope }))))('rejects a supplied $kind model with a $scope declared tenant scope before persistence', async ({ kind, scope }) => {
+  const { db, SpecializedProfile, owner, lifecycle } = await setup(kind, true)
+  const definition: typeof SpecializedProfile.definition = {
+    ...SpecializedProfile.definition,
+    globalScopes: scope === 'replaced' ? { tenant: query => query.where('tenantId', 2) } : SpecializedProfile.definition.globalScopes,
+  }
+  const SuppliedProfile = ModelRepository.from<typeof definition.table>(definition, db)
+  const profile = SuppliedProfile.make({ id: 'foreign', name: 'Original' }).forceFill({ tenantId: 2 })
+  await profile.save()
+  lifecycle.length = 0
+  profile.set('name', 'Forbidden')
+  await expect(owner.saveRelated('profile', profile)).rejects.toBeInstanceOf(SecurityError)
+  expect(lifecycle).toEqual([])
+  expect(profile.get('ownerId')).toBeNull()
+  expect(owner.get('profileId')).toBeNull()
+  expect((await SuppliedProfile.findOrFail('foreign')).get('name')).toBe('Original')
+})
+
+it('preserves the supplied lifecycle when the declared tenant scope is retained', async () => {
+  const { db, Profile, SpecializedProfile, owner, lifecycle } = await setup('hasOne', true)
+  const SuppliedProfile = ModelRepository.from<typeof SpecializedProfile.definition.table>({ ...SpecializedProfile.definition, globalScopes: Profile.definition.globalScopes }, db)
+  const profile = SuppliedProfile.make({ id: 'allowed', name: 'Original' }).forceFill({ tenantId: 1 })
+  await profile.save()
+  lifecycle.length = 0
+  profile.set('name', 'Updated')
+  expect(await owner.saveRelated('profile', profile)).toBe(profile)
+  expect(lifecycle).toEqual(['specialized:updating', 'specialized:saved'])
+  expect((await SuppliedProfile.findOrFail('allowed')).get('name')).toBe('Updated')
 })

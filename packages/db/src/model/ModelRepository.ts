@@ -3843,6 +3843,7 @@ export class ModelRepository<
       expected.definition.table.tableName !== actual.definition.table.tableName
       || expected.definition.name !== actual.definition.name
       || expected.getConnection().getContextId() !== actual.getConnection().getContextId()
+      || Object.entries(expected.definition.globalScopes).some(([name, scope]) => actual.definition.globalScopes[name] !== scope)
     ) {
       throw new SecurityError(`Relation "${relationName}" on model "${this.definition.name}" expects related model "${expected.definition.name}".`)
     }

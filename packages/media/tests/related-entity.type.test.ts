@@ -1,5 +1,5 @@
 import { expectTypeOf, it } from 'vitest'
-import { belongsToMany, column, defineGeneratedTable, defineModel, hasMany, hasOne, type ModelQueryBuilder } from '@holo-js/db'
+import { belongsToMany, column, defineGeneratedTable, defineModel, hasMany, hasOne, type ModelQueryBuilder, type ModelReference } from '@holo-js/db'
 import { collection, conversion, defineMediaModel } from '../src'
 
 const profiles = defineGeneratedTable('related_media_profiles', {
@@ -24,6 +24,16 @@ const Profile = defineMediaModel(defineModel(profiles, {
   collections: [collection('avatars').disk('private')],
   conversions: [conversion('thumb').width(32)],
 })
+declare module '@holo-js/db' {
+  interface RegisteredModels {
+    RelatedMediaProfile: ModelReference<typeof profiles>
+  }
+
+  interface RegisteredModelDefinitions {
+    RelatedMediaProfile: typeof Profile
+  }
+}
+
 const owners = defineGeneratedTable('related_media_owners', {
   id: column.string().primaryKey(),
   title: column.string(),
@@ -87,6 +97,20 @@ it('preserves nested loaded relations and pivot data alongside media extensions'
     expectTypeOf(json.profiles[0]?.notes[0]?.body).toEqualTypeOf<string | undefined>()
     expectTypeOf(json.members[0]?.membership.approved).toEqualTypeOf<boolean | undefined>()
     expectTypeOf<Extract<keyof NonNullable<typeof json.profiles[0]>, 'addMedia' | 'getMedia'>>().toBeNever()
+    expectTypeOf<Extract<keyof NonNullable<typeof json.members[0]>, 'addMedia' | 'getMedia'>>().toBeNever()
+  }
+  if (false) await check()
+})
+
+it('preserves concrete media extensions through registered named relations', async () => {
+  const NamedOwner = defineModel(owners, {
+    timestamps: false,
+    relations: { profile: hasOne('RelatedMediaProfile', 'ownerId') },
+  })
+  const check = async () => {
+    const owner = await NamedOwner.with('profile').firstOrFail()
+    expectTypeOf(owner.profile?.getMedia).toEqualTypeOf<ProfileEntity['getMedia'] | undefined>()
+    expectTypeOf(owner.profile?.getFirstMediaUrl).toEqualTypeOf<ProfileEntity['getFirstMediaUrl'] | undefined>()
   }
   if (false) await check()
 })

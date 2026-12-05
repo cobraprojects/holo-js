@@ -743,11 +743,13 @@ export type OwnerRelationQuery<TRelation extends RelationDefinition> = ModelQuer
 >
 
 type WithRelatedEntityExtensions<TRelation extends RelationDefinition, TEntity>
-  = TRelation extends { readonly related: () => { hydrate(row: never): infer THydrated } }
-    ? Exclude<keyof Awaited<THydrated>, keyof Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>>> extends infer TKey
-      ? [TKey] extends [never]
-        ? TEntity
-        : TEntity & Pick<Awaited<THydrated>, Extract<TKey, keyof Awaited<THydrated>>>
+  = TRelation extends { readonly related: () => infer TReference }
+    ? ResolveModelDefinition<TReference> extends { hydrate(row: never): infer THydrated }
+      ? Exclude<keyof Awaited<THydrated>, keyof Entity<RelatedEntityTable<TRelation>, RelatedRelationsOfRelation<TRelation>>> extends infer TKey
+        ? [TKey] extends [never]
+          ? TEntity
+          : TEntity & Pick<Awaited<THydrated>, Extract<TKey, keyof Awaited<THydrated>>>
+        : TEntity
       : TEntity
     : TEntity
 
@@ -871,7 +873,7 @@ type SerializeLoadedValue<TValue>
 export type SerializeLoaded<TLoaded>
   = unknown extends TLoaded
     ? unknown
-    : { readonly [K in keyof TLoaded]: SerializeLoadedValue<TLoaded[K]> }
+    : { readonly [K in keyof TLoaded as TLoaded[K] extends (...args: never[]) => unknown ? never : K]: SerializeLoadedValue<TLoaded[K]> }
 
 /**
  * The serialized (JSON) form of an entity with eager-loaded relations.
