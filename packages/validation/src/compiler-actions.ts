@@ -2,13 +2,13 @@ import * as v from 'valibot'
 import { isSafeRecordInput, isWebFileLike } from './contracts-support'
 import type { FieldDefinition, FieldKind } from './contracts-types'
 
-export function exactSizeAction(definition: FieldDefinition, value: number, message?: string) {
+export function exactSizeAction(definition: FieldDefinition, value: number, message?: string, outputKind?: FieldKind) {
   const fallback = message ?? defaultSizeMessage(definition.kind, value)
 
   if (definition.kind === 'record') return v.entries(value, fallback)
 
   if (definition.kind === 'union') {
-    return v.check((input: unknown) => unionSize(input, false) === value, fallback)
+    return v.check((input: unknown) => unionSize(input, false, outputKind) === value, fallback)
   }
 
   if (definition.kind === 'string' || definition.kind === 'array') {
@@ -18,13 +18,13 @@ export function exactSizeAction(definition: FieldDefinition, value: number, mess
   return v.check((input: unknown) => input === value, fallback)
 }
 
-export function minAction(definition: FieldDefinition, value: number, message?: string) {
+export function minAction(definition: FieldDefinition, value: number, message?: string, outputKind?: FieldKind) {
   const fallback = message ?? defaultMinMessage(definition.kind, value)
 
   if (definition.kind === 'record') return v.minEntries(value, fallback)
 
   if (definition.kind === 'union') {
-    return v.check((input: unknown) => unionSize(input, !definition.sensitive) >= value, fallback)
+    return v.check((input: unknown) => unionSize(input, !definition.sensitive, outputKind) >= value, fallback)
   }
 
   if (definition.kind === 'file') {
@@ -50,13 +50,13 @@ export function minAction(definition: FieldDefinition, value: number, message?: 
   return v.minValue(value, fallback)
 }
 
-export function maxAction(definition: FieldDefinition, value: number, message?: string) {
+export function maxAction(definition: FieldDefinition, value: number, message?: string, outputKind?: FieldKind) {
   const fallback = message ?? defaultMaxMessage(definition.kind, value)
 
   if (definition.kind === 'record') return v.maxEntries(value, fallback)
 
   if (definition.kind === 'union') {
-    return v.check((input: unknown) => unionSize(input, false) <= value, fallback)
+    return v.check((input: unknown) => unionSize(input, false, outputKind) <= value, fallback)
   }
 
   if (definition.kind === 'string' || definition.kind === 'array') {
@@ -66,11 +66,12 @@ export function maxAction(definition: FieldDefinition, value: number, message?: 
   return v.maxValue(value, fallback)
 }
 
-function unionSize(input: unknown, trim: boolean): number {
+function unionSize(input: unknown, trim: boolean, outputKind?: FieldKind): number {
   if (typeof input === 'string') return (trim ? input.trim() : input).length
   if (Array.isArray(input)) return input.length
-  if (isSafeRecordInput(input)) return Object.keys(input).length
+  if (outputKind === 'record' && isSafeRecordInput(input)) return Object.keys(input).length
   if (isWebFileLike(input) && typeof input.size === 'number') return input.size
+  if (isSafeRecordInput(input)) return Object.keys(input).length
   return typeof input === 'number' ? input : Number.NaN
 }
 

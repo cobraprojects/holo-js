@@ -42,6 +42,7 @@ import {
   normalizeSchemaShape,
   markDefinitionSensitive,
   parseByteSize,
+  parseInputPath,
 } from './contracts-support'
 import { readHoloFieldErrors } from '@holo-js/kernel/field-errors'
 import { DEFAULT_VALIDATION_BAG } from './error-bag'
@@ -745,6 +746,7 @@ export const validationInternals = {
   normalizeRequestInput,
   normalizeSchemaShape,
   parseByteSize,
+  parseInputPath,
   parseValidationExceptionDigest,
   resolveCompiledSchema,
   setValidationExceptionMetadata,

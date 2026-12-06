@@ -234,7 +234,7 @@ function pathToken(segment: string): string | number | '' {
 
 type InputPathToken = string | number | { readonly key: string }
 
-function parsePathTokens(path: string): readonly InputPathToken[] {
+export function parseInputPath(path: string): readonly InputPathToken[] {
   const tokens: InputPathToken[] = []
   let index = 0
 
@@ -371,7 +371,7 @@ export function assignNestedValue(
   indexes: ArrayIndexes = new Map(),
   indexLimit = Number.POSITIVE_INFINITY,
 ): void {
-  const tokens = parsePathTokens(path)
+  const tokens = parseInputPath(path)
   if (tokens.length === 0) {
     return
   }

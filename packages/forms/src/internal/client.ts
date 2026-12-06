@@ -1,4 +1,4 @@
-import { appendFieldPath, isFieldPathWithin, normalizeFieldPath } from '@holo-js/validation/internal/error-bag'
+import { appendFieldPath, formatFieldPath, isFieldPathWithin, normalizeFieldPath } from '@holo-js/validation/internal/error-bag'
 import type {
   FormFailureInput,
   FormFailurePayload,
@@ -24,6 +24,7 @@ import {
   type ValidationSchema,
   type WebFileLike,
   safeParse,
+  validationInternals,
 } from '@holo-js/validation'
 import { getClientCsrfConfig, getClientCsrfField } from '../client-security'
 import { validationExceptionToFailure } from './validation-exception'
@@ -354,6 +355,30 @@ export async function runWithBrowserFormElement<TData, TSuccess>(
   }
 
   return await formClient.submit()
+}
+
+function collectNativeFieldPaths(names: Iterable<string>): {
+  readonly paths: ReadonlySet<string>
+  readonly appendedArrays: readonly string[]
+} {
+  const paths = new Set<string>()
+  const appendedArrays = new Set<string>()
+  for (const name of names) {
+    try {
+      let path = ''
+      for (const token of validationInternals.parseInputPath(name)) {
+        if (token === '') {
+          if (path) appendedArrays.add(path)
+          break
+        }
+        path = appendFieldPath(path, typeof token === 'object' ? token.key : token)
+        paths.add(path)
+      }
+    } catch {
+      continue
+    }
+  }
+  return { paths, appendedArrays: [...appendedArrays] }
 }
 
 function collectErrorsForPath(
@@ -783,9 +808,18 @@ export function createFormClient<TSchema extends ValidationSchema, TSuccess = un
       const liveFormData = getActiveBrowserFormData(liveForm)
       const formData = liveFormData ?? buildFormData(state.values)
       if (liveFormData) {
-        const nativeFields = new Set([...liveFormData.keys()].map(name => name.replace(/\[\d+\]$/, '[]')))
+        const nativeNames = [...liveFormData.keys()]
+        const nativeFields = new Set(nativeNames.map(name => name.replace(/\[\d+\]$/, '[]')))
+        let nativePaths: ReturnType<typeof collectNativeFieldPaths> | undefined
         for (const [name, value] of buildFormData(state.values)) {
-          if (!nativeFields.has(name)) formData.append(name, value)
+          if (nativeFields.has(name)) continue
+          if (name.endsWith('[{}]')) {
+            nativePaths ??= collectNativeFieldPaths(nativeNames)
+            const parent = formatFieldPath(validationInternals.parseInputPath(name.slice(0, -4))
+              .map(token => typeof token === 'object' ? token.key : token))
+            if (nativePaths.paths.has(parent) || nativePaths.appendedArrays.some(path => isFieldPathWithin(parent, path))) continue
+          }
+          formData.append(name, value)
         }
       }
       const localSubmission = liveFormData

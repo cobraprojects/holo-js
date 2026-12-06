@@ -55,6 +55,26 @@ globalThis.submitRecordForm = async () => {
   await form.setValue('metadata["a.b"]', 'dot')
   return { invalid: invalid.valid, error, literalInvalid: literalInvalid.valid, literalError, submitted: await form.submit() }
 }
+globalThis.submitEmptyNativeRecord = async (parent, controlName, mode = 'record') => {
+  const element = document.createElement('form')
+  if (controlName) {
+    const input = document.createElement('input')
+    input.name = controlName
+    input.value = 'blue'
+    element.append(input)
+  }
+  document.body.append(element)
+  try {
+    const record = field.record(mode === 'array-values' ? field.array(field.string()) : field.string())
+    const form = createFormClient(schema({ [parent]: mode === 'records-array' ? field.array(record) : record }), {
+      initialValues: { [parent]: mode === 'records-array' ? [{}] : {} },
+      submitter: ({ values, formData }) => ({ ok: true, status: 200, data: { values, entries: Object.fromEntries(formData) } }),
+    })
+    return await runWithBrowserFormElement(form, element)
+  } finally {
+    element.remove()
+  }
+}
 globalThis.submitEndpointForm = async (apiUrl) => {
   const form = createFormClient(schema({ email: field.string().required().email() }), {
     action: apiUrl + '/contact', credentials: 'include', csrf: { endpoint: apiUrl + '/csrf' },
@@ -138,7 +158,7 @@ globalThis.submitNativeConcurrentForms = async () => {
 }
 
 `)
-execFileSync('bun', ['build', entry, '--target=browser', '--define', 'process.env.NODE_ENV="production"', '--define', 'process.env={}', '--outfile', bundle], { cwd: root, stdio: 'pipe' })
+execFileSync('bun', ['build', entry, '--conditions=@holo-js/source', '--target=browser', '--define', 'process.env.NODE_ENV="production"', '--define', 'process.env={}', '--outfile', bundle], { cwd: root, stdio: 'pipe' })
 const javascript = await readFile(bundle)
 const server = createServer((request, response) => {
   if (request.url === '/client.js') {
@@ -172,6 +192,34 @@ try {
           values: { metadata: { color: 'green', size: 'large', 'a.b': 'dot' } },
           entries: { 'metadata.color': 'green', 'metadata.size': 'large', 'metadata["a.b"]': 'dot' },
         })
+      } finally {
+        await page.close()
+      }
+    })
+    await suite.test('merges native record members without conflicting empty-record markers', async () => {
+      const page = await browser.newPage()
+      try {
+        await page.goto(url)
+        for (const [parent, controlName, member, mode = 'record'] of [
+          ['metadata', 'metadata.color', 'color'],
+          ['metadata', 'metadata[color]', 'color'],
+          ['metadata', '["metadata"].color', 'color'],
+          ['meta.data', '["meta.data"][color]', 'color'],
+          ['metadata', 'metadata["a.b"]', 'a.b'],
+          ['metadata', 'metadata.tags[]', 'tags', 'array-values'],
+          ['items', 'items[][name]', 'name', 'records-array'],
+          ['items', 'items[00][name]', 'name', 'records-array'],
+        ]) {
+          const result = await page.evaluate(({ parent, controlName, mode }) => globalThis.submitEmptyNativeRecord(parent, controlName, mode), { parent, controlName, mode })
+          assert.deepEqual(result, { ok: true, status: 200, data: {
+            values: { [parent]: mode === 'records-array' ? [{ [member]: 'blue' }] : { [member]: mode === 'array-values' ? ['blue'] : 'blue' } },
+            entries: { [controlName]: 'blue' },
+          } }, controlName)
+        }
+        const unrelated = await page.evaluate(() => globalThis.submitEmptyNativeRecord('metadata', ' metadata.color'))
+        assert.deepEqual(unrelated, { ok: true, status: 200, data: { values: { metadata: {} }, entries: { ' metadata.color': 'blue', 'metadata[{}]': '' } } })
+        const empty = await page.evaluate(() => globalThis.submitEmptyNativeRecord('metadata', null))
+        assert.deepEqual(empty, { ok: true, status: 200, data: { values: { metadata: {} }, entries: { 'metadata[{}]': '' } } })
       } finally {
         await page.close()
       }
