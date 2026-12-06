@@ -55,19 +55,22 @@ globalThis.submitRecordForm = async () => {
   await form.setValue('metadata["a.b"]', 'dot')
   return { invalid: invalid.valid, error, literalInvalid: literalInvalid.valid, literalError, submitted: await form.submit() }
 }
-globalThis.submitEmptyNativeRecord = async (parent, controlName, mode = 'record') => {
+globalThis.submitEmptyNativeContainer = async (parent, controlName, mode = 'record') => {
   const element = document.createElement('form')
   if (controlName) {
     const input = document.createElement('input')
     input.name = controlName
-    input.value = 'blue'
+    input.value = controlName.endsWith('[{}]') || controlName.endsWith('[[]]') ? '' : 'blue'
     element.append(input)
   }
   document.body.append(element)
   try {
-    const record = field.record(mode === 'array-values' ? field.array(field.string()) : field.string())
-    const form = createFormClient(schema({ [parent]: mode === 'records-array' ? field.array(record) : record }), {
-      initialValues: { [parent]: mode === 'records-array' ? [{}] : {} },
+    const array = field.array(field.string())
+    const record = field.record(mode === 'array-values' || mode === 'empty-array-member' ? array : field.string())
+    const definition = mode === 'records-array' ? field.array(record) : mode === 'array' ? array : record
+    const initial = mode === 'records-array' ? [{}] : mode === 'array' ? [] : mode === 'empty-array-member' ? { tags: [] } : {}
+    const form = createFormClient(schema({ [parent]: definition }), {
+      initialValues: { [parent]: initial },
       submitter: ({ values, formData }) => ({ ok: true, status: 200, data: { values, entries: Object.fromEntries(formData) } }),
     })
     return await runWithBrowserFormElement(form, element)
@@ -196,7 +199,7 @@ try {
         await page.close()
       }
     })
-    await suite.test('merges native record members without conflicting empty-record markers', async () => {
+    await suite.test('merges native container members without conflicting empty markers', async () => {
       const page = await browser.newPage()
       try {
         await page.goto(url)
@@ -207,18 +210,29 @@ try {
           ['meta.data', '["meta.data"][color]', 'color'],
           ['metadata', 'metadata["a.b"]', 'a.b'],
           ['metadata', 'metadata.tags[]', 'tags', 'array-values'],
+          ['metadata', 'metadata.tags[]', 'tags', 'empty-array-member'],
+          ['metadata', '["metadata"][tags][]', 'tags', 'empty-array-member'],
+          ['metadata', 'metadata[]', '', 'array'],
+          ['metadata', 'metadata[00]', '', 'array'],
           ['items', 'items[][name]', 'name', 'records-array'],
           ['items', 'items[00][name]', 'name', 'records-array'],
         ]) {
-          const result = await page.evaluate(({ parent, controlName, mode }) => globalThis.submitEmptyNativeRecord(parent, controlName, mode), { parent, controlName, mode })
+          const result = await page.evaluate(({ parent, controlName, mode }) => globalThis.submitEmptyNativeContainer(parent, controlName, mode), { parent, controlName, mode })
           assert.deepEqual(result, { ok: true, status: 200, data: {
-            values: { [parent]: mode === 'records-array' ? [{ [member]: 'blue' }] : { [member]: mode === 'array-values' ? ['blue'] : 'blue' } },
+            values: { [parent]: mode === 'records-array' ? [{ [member]: 'blue' }] : mode === 'array' ? ['blue'] : { [member]: mode === 'array-values' || mode === 'empty-array-member' ? ['blue'] : 'blue' } },
             entries: { [controlName]: 'blue' },
           } }, controlName)
         }
-        const unrelated = await page.evaluate(() => globalThis.submitEmptyNativeRecord('metadata', ' metadata.color'))
+        for (const [mode, marker, value] of [['record', '[{}]', {}], ['array', '[[]]', []]]) {
+          const name = '["metadata"]' + marker
+          const result = await page.evaluate(({ name, mode }) => globalThis.submitEmptyNativeContainer('metadata', name, mode), { name, mode })
+          assert.deepEqual(result, { ok: true, status: 200, data: { values: { metadata: value }, entries: { [name]: '' } } })
+        }
+        const emptyArray = await page.evaluate(() => globalThis.submitEmptyNativeContainer('metadata', null, 'array'))
+        assert.deepEqual(emptyArray, { ok: true, status: 200, data: { values: { metadata: [] }, entries: { 'metadata[[]]': '' } } })
+        const unrelated = await page.evaluate(() => globalThis.submitEmptyNativeContainer('metadata', ' metadata.color'))
         assert.deepEqual(unrelated, { ok: true, status: 200, data: { values: { metadata: {} }, entries: { ' metadata.color': 'blue', 'metadata[{}]': '' } } })
-        const empty = await page.evaluate(() => globalThis.submitEmptyNativeRecord('metadata', null))
+        const empty = await page.evaluate(() => globalThis.submitEmptyNativeContainer('metadata', null))
         assert.deepEqual(empty, { ok: true, status: 200, data: { values: { metadata: {} }, entries: { 'metadata[{}]': '' } } })
       } finally {
         await page.close()

@@ -454,9 +454,9 @@ export function normalizeFormData(input: FormData | URLSearchParams): Record<str
   }
 
   for (const [key, value] of input.entries()) {
-    if (key.endsWith('[{}]')) {
+    if (key.endsWith('[{}]') || key.endsWith('[[]]')) {
       if (value !== '') throw new MalformedInputError(INVALID_FIELD_NAME)
-      assignNestedValue(output, key.slice(0, -4), createObjectContainer(), indexes, entryCount)
+      assignNestedValue(output, key.slice(0, -4), key.endsWith('[[]]') ? [] : createObjectContainer(), indexes, entryCount)
     } else {
       assignNestedValue(output, key, value, indexes, entryCount)
     }

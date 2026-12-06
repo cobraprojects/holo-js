@@ -366,7 +366,8 @@ function collectNativeFieldPaths(names: Iterable<string>): {
   for (const name of names) {
     try {
       let path = ''
-      for (const token of validationInternals.parseInputPath(name)) {
+      const inputPath = name.endsWith('[{}]') || name.endsWith('[[]]') ? name.slice(0, -4) : name
+      for (const token of validationInternals.parseInputPath(inputPath)) {
         if (token === '') {
           if (path) appendedArrays.add(path)
           break
@@ -813,7 +814,7 @@ export function createFormClient<TSchema extends ValidationSchema, TSuccess = un
         let nativePaths: ReturnType<typeof collectNativeFieldPaths> | undefined
         for (const [name, value] of buildFormData(state.values)) {
           if (nativeFields.has(name)) continue
-          if (name.endsWith('[{}]')) {
+          if (name.endsWith('[{}]') || name.endsWith('[[]]')) {
             nativePaths ??= collectNativeFieldPaths(nativeNames)
             const parent = formatFieldPath(validationInternals.parseInputPath(name.slice(0, -4))
               .map(token => typeof token === 'object' ? token.key : token))

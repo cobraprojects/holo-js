@@ -18,6 +18,93 @@ function withinNativeScope<TValue>(create: () => TValue): TValue {
 }
 
 describe('Nuxt forms with native Vue', () => {
+  it.each(['scalar', 'record'] as const)('exposes current %s union values while change validation is pending', async (initial) => {
+    let release: (valid: boolean) => void = () => {}
+    const pending = new Promise<boolean>((resolve) => { release = resolve })
+    let checks = 0
+    const contract = schema({ metadata: field.union([field.string(), field.record(field.string())]).customAsync(async () => {
+      checks += 1
+      return pending
+    }) })
+    const form = withinNativeScope(() => useForm(contract, {
+      validateOn: 'change',
+      initialValues: { metadata: initial === 'scalar' ? 'initial' : { color: 'initial' } },
+    }))
+    try {
+      if (initial === 'record') {
+        const stale = form.values.metadata
+        form.values.metadata = 'plain'
+        expect(form.values.metadata).toBe('plain')
+        if (typeof stale === 'object') expect(Reflect.set(stale, 'stale', 'ignored')).toBe(false)
+        expect(form.values.metadata).toBe('plain')
+        await expect.poll(() => checks).toBe(1)
+      }
+      form.values.metadata = { color: 'blue' }
+      await expect.poll(() => checks).toBe(initial === 'record' ? 2 : 1)
+      const metadata = form.values.metadata
+      if (typeof metadata !== 'object') throw new Error('Expected current record view')
+      metadata['a.b'] = 'green'
+      expect(Object.keys(metadata)).toEqual(['color', 'a.b'])
+      await expect.poll(() => checks).toBe(initial === 'record' ? 3 : 2)
+      release(true)
+      expect((await form.validate()).data?.metadata).toEqual({ color: 'blue', 'a.b': 'green' })
+      expect(form.values.metadata).toBe(metadata)
+    } finally {
+      release(true)
+    }
+  })
+
+  it.each(['submit', 'change'] as const)('adds and deletes dynamic record bindings with %s validation', async (validateOn) => {
+    const rendered: string[] = []
+    const form = withinNativeScope(() => {
+      const form = useForm(schema({ metadata: field.record(field.string().required()) }), {
+        initialValues: { metadata: {} },
+        validateOn,
+      })
+      const metadata = form.values.metadata
+      watchEffect(() => rendered.push(Object.keys(metadata).join(',')))
+      return form
+    })
+    const metadata = form.values.metadata
+    metadata.color = 'blue'
+    expect(metadata.color).toBe('blue')
+    expect(Object.keys(metadata)).toEqual(['color'])
+    expect((await form.validate()).data?.metadata).toEqual({ color: 'blue' })
+    await nextTick()
+    expect(rendered).toContain('color')
+    expect(form.values.metadata).toBe(metadata)
+    metadata['a.b'] = ''
+    expect(Object.keys(metadata)).toEqual(['color', 'a.b'])
+    if (validateOn === 'change') {
+      await expect.poll(() => form.errors.first('metadata["a.b"]')).toBe('This field is required.')
+    } else {
+      await form.validate()
+    }
+    expect(form.errors.first('metadata["a.b"]')).toBe('This field is required.')
+    delete metadata.color
+    expect(metadata.color).toBeUndefined()
+    expect(Object.keys(metadata)).toEqual(['a.b'])
+    delete metadata['a.b']
+    expect(Object.keys(metadata)).toEqual([])
+    if (validateOn === 'change') await expect.poll(() => form.valid).toBe(true)
+    await nextTick()
+    expect(rendered.at(-1)).toBe('')
+    await expect(form.submit()).resolves.toMatchObject({ ok: true, data: { metadata: {} } })
+  })
+
+  it.each(['sort', 'reverse', 'fill', 'copyWithin'] as const)('preserves native chaining and return values after %s', async (method) => {
+    const form = withinNativeScope(() => useForm(schema({ tags: field.array(field.string()) }), {
+      initialValues: { tags: ['b', 'a'] },
+    }))
+    const tags = form.values.tags
+    const result = method === 'fill' ? tags.fill('x') : method === 'copyWithin' ? tags.copyWithin(0, 1) : tags[method]()
+    const expected = method === 'fill' ? ['x', 'x'] : method === 'copyWithin' ? ['a', 'a'] : ['a', 'b']
+    expect(result).toBe(tags)
+    expect(result.push('c')).toBe(3)
+    expect(result.splice(0, 1)).toEqual([expected[0]])
+    expect((await form.validate()).data?.tags).toEqual([expected[1], 'c'])
+  })
+
   it('copies reactive record views at native state assignment boundaries', async () => {
     const form = withinNativeScope(() => useForm(schema({
       metadata: field.record(field.string()),

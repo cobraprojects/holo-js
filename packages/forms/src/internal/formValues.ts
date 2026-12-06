@@ -149,6 +149,7 @@ export function buildFormData(value: unknown, path = '', formData: FormData = ne
     return formData
   }
   if (Array.isArray(value)) {
+    if (value.length === 0 && path) formData.append(`${path}[[]]`, '')
     for (const [index, item] of value.entries()) {
       buildFormData(item, `${path}[${isPlainFormObject(item) || Array.isArray(item) ? index : ''}]`, formData)
     }

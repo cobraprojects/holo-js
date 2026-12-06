@@ -1,4 +1,4 @@
-import { appendFieldPath, createObjectContainer } from '@holo-js/validation/internal/error-bag'
+import { appendFieldPath, createObjectContainer, normalizeFieldPath } from '@holo-js/validation/internal/error-bag'
 import { onScopeDispose, reactive, shallowRef, watchEffect } from 'vue'
 import { useCookie } from '#app'
 import { normalizeHoloHttpError } from '@holo-js/adapter-shared/client'
@@ -60,12 +60,6 @@ const ARRAY_MUTATION_METHODS = new Set([
   'splice',
   'unshift',
 ])
-
-function isLeafValue(value: unknown): boolean {
-  return value instanceof Date
-    || value instanceof Blob
-    || (!Array.isArray(value) && !isPlainObject(value))
-}
 
 function readBrowserCookie(name: string): string | undefined {
   const cookie = (globalThis as { readonly document?: { readonly cookie?: string } }).document?.cookie
@@ -216,7 +210,7 @@ function createArrayMutationView(
           const next = latest.slice()
           const result = Reflect.get(next, key, next).apply(next, args)
           void getForm().setValue(path, next)
-          return result
+          return result === next ? reactive(proxy) : result
         }
       }
 
@@ -250,7 +244,77 @@ function createArrayMutationView(
   return proxy
 }
 
-function defineLeafAccessor(
+function createObjectMutationView(
+  path: string,
+  getForm: FormValuesGetter,
+  version: { value: number },
+  arrayCache: WeakMap<readonly unknown[], unknown[]>,
+): Record<string, unknown> {
+  const children = new Map<string, Record<string, unknown>>()
+  const proxy: Record<string, unknown> = new Proxy(createObjectContainer(), {
+    get(_target, key) {
+      void version.value
+      if (typeof key !== 'string') return undefined
+      const memberPath = appendFieldPath(path, key)
+      const value = getValueAtPath(getForm().values, memberPath)
+      if (isPlainObject(value)) {
+        let child = children.get(key)
+        if (!child) {
+          child = createObjectMutationView(memberPath, getForm, version, arrayCache)
+          children.set(key, child)
+        }
+        return child
+      }
+      children.delete(key)
+      return Array.isArray(value)
+        ? createArrayMutationView(value, memberPath, getForm, version, arrayCache)
+        : value
+    },
+    set(_target, key, value) {
+      if (typeof key !== 'string' || !isPlainObject(getValueAtPath(getForm().values, path))) return false
+      const memberPath = appendFieldPath(path, key)
+      try {
+        normalizeFieldPath(memberPath)
+      } catch {
+        return false
+      }
+      void getForm().setValue(memberPath, value)
+      return true
+    },
+    deleteProperty(_target, key) {
+      const current = getValueAtPath(getForm().values, path)
+      if (!isPlainObject(current)) return false
+      if (!Object.hasOwn(current, key)) return true
+      const next = Object.fromEntries(Object.entries(current).filter(([name]) => name !== key))
+      if (typeof key === 'string') children.delete(key)
+      void getForm().setValue(path, next)
+      return true
+    },
+    has(_target, key) {
+      void version.value
+      const current = getValueAtPath(getForm().values, path)
+      return isPlainObject(current) && Object.hasOwn(current, key)
+    },
+    ownKeys() {
+      void version.value
+      const current = getValueAtPath(getForm().values, path)
+      for (const key of children.keys()) {
+        if (!isPlainObject(current) || !Object.hasOwn(current, key)) children.delete(key)
+      }
+      return isPlainObject(current) ? Reflect.ownKeys(current) : []
+    },
+    getOwnPropertyDescriptor(_target, key) {
+      void version.value
+      const current = getValueAtPath(getForm().values, path)
+      return isPlainObject(current) && Object.hasOwn(current, key)
+        ? { configurable: true, enumerable: true, writable: true, value: Reflect.get(proxy, key) }
+        : undefined
+    },
+  })
+  return proxy
+}
+
+function defineValueAccessor(
   target: Record<string, unknown>,
   key: string,
   path: string,
@@ -263,12 +327,17 @@ function defineLeafAccessor(
     return
   }
 
+  let objectView: Record<string, unknown> | undefined
   Object.defineProperty(target, key, {
     enumerable: true,
     configurable: true,
     get() {
       void version.value
       const value = getValueAtPath(getForm().values, path)
+      if (isPlainObject(value)) {
+        objectView ??= createObjectMutationView(path, getForm, version, arrayCache)
+        return objectView
+      }
       return Array.isArray(value)
         ? createArrayMutationView(value, path, getForm, version, arrayCache)
         : value
@@ -301,39 +370,8 @@ function syncValuesView(
     }
   }
 
-  for (const [key, item] of Object.entries(source)) {
-    const path = appendFieldPath(prefix, key)
-    const current = target[key]
-
-    if (Array.isArray(item)) {
-      if (isPlainObject(current)) {
-        delete target[key]
-      }
-
-      defineLeafAccessor(target, key, path, getForm, version, arrayCache)
-      continue
-    }
-
-    if (isLeafValue(item)) {
-      if (isPlainObject(current)) {
-        delete target[key]
-      }
-
-      defineLeafAccessor(target, key, path, getForm, version, arrayCache)
-      continue
-    }
-
-    const view = isPlainObject(current) && current !== item ? current : createObjectContainer()
-    Object.defineProperty(target, key, {
-      configurable: true,
-      enumerable: true,
-      get: () => view,
-      set(nextValue: unknown) {
-        void getForm().setValue(path, nextValue)
-      },
-    })
-
-    syncValuesView(view, item, getForm, version, arrayCache, path)
+  for (const key of Object.keys(source)) {
+    defineValueAccessor(target, key, appendFieldPath(prefix, key), getForm, version, arrayCache)
   }
 }
 
@@ -439,7 +477,6 @@ export function useForm<TSchema extends ValidationSchema, TSuccess = unknown>(
 }
 
 export const nuxtFormInternals = {
-  isLeafValue,
   readBrowserCookie,
   readCookie,
   parseFlashedValidationPayload,
@@ -448,6 +485,7 @@ export const nuxtFormInternals = {
   createHttpHandledFormOptions,
   getValueAtPath,
   createArrayMutationView,
-  defineLeafAccessor,
+  createObjectMutationView,
+  defineValueAccessor,
   syncValuesView,
 }
