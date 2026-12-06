@@ -18,6 +18,7 @@ export type FieldExecution = {
   readonly requiredMissing: boolean
   shapeValue: unknown
   baseValid: boolean
+  selectedUnionKind?: FieldKind
   readonly checks: RuleValue[]
   readonly customIssues: Map<FieldRule, string>
   readonly confirmationResults: Map<FieldRule, boolean>

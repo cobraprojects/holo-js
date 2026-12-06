@@ -402,7 +402,7 @@ describe('@holo-js/validation contracts', () => {
       },
     })
 
-    expect(FIELD_KINDS).toEqual(['string', 'number', 'boolean', 'date', 'file', 'array', 'union'])
+    expect(FIELD_KINDS).toEqual(['string', 'number', 'boolean', 'date', 'file', 'array', 'union', 'record'])
     expect(SUPPORTED_RULE_FAMILIES).toContain('confirmed')
     expect(registerUser.kind).toBe('schema')
     expect(registerUser['~standard'].version).toBe(1)

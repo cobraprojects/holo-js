@@ -1,3 +1,5 @@
+import { appendFieldPath, parseFieldPath } from '@holo-js/validation/internal/error-bag'
+
 type SchemaFieldLike = {
   readonly kind: 'field'
   readonly definition: object
@@ -76,30 +78,35 @@ export function mergeFormValues<TData>(base: TData, override: Partial<TData> | u
   return output as TData
 }
 
-function splitFormPath(path: string): readonly string[] {
-  return path.split('.').map(part => part.trim()).filter(Boolean)
-}
-
 export function getFormValueAtPath(root: unknown, path: string): unknown {
+  let parts: readonly (string | number)[]
+  try {
+    parts = parseFieldPath(path)
+  } catch {
+    return undefined
+  }
   let cursor = root
-  for (const part of splitFormPath(path)) {
+  for (const part of parts) {
     if (!isPlainFormObject(cursor) && !Array.isArray(cursor)) return undefined
-    cursor = (cursor as Record<string, unknown>)[part]
+    if (!Object.hasOwn(cursor, part)) return undefined
+    cursor = (cursor as Record<string, unknown>)[String(part)]
   }
   return cursor
 }
 
-const UNSAFE_FORM_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
-
 export function setFormValueAtPath(root: Record<string, unknown>, path: string, value: unknown): void {
-  const parts = splitFormPath(path)
-  if (parts.some(part => UNSAFE_FORM_PATH_SEGMENTS.has(part))) return
+  let parts: readonly (string | number)[]
+  try {
+    parts = parseFieldPath(path)
+  } catch {
+    return
+  }
   let cursor: Record<string, unknown> | unknown[] = root
 
   for (const [index, part] of parts.entries()) {
     const last = index === parts.length - 1
     const nextPart = parts[index + 1]
-    if (!nextPart && !last) return
+    if (nextPart === undefined && !last) return
 
     if (Array.isArray(cursor)) {
       const offset = Number(part)
@@ -109,25 +116,25 @@ export function setFormValueAtPath(root: Record<string, unknown>, path: string, 
         return
       }
       const existing = cursor[offset]
-      if (!isPlainFormObject(existing) && !Array.isArray(existing)) cursor[offset] = /^\d+$/.test(nextPart!) ? [] : {}
+      if (!isPlainFormObject(existing) && !Array.isArray(existing)) cursor[offset] = typeof nextPart === 'number' ? [] : {}
       cursor = cursor[offset] as Record<string, unknown> | unknown[]
       continue
     }
 
     if (last) {
-      cursor[part] = value
+      cursor[String(part)] = value
       return
     }
-    const existing = cursor[part]
-    if (!isPlainFormObject(existing) && !Array.isArray(existing)) cursor[part] = /^\d+$/.test(nextPart!) ? [] : {}
-    cursor = cursor[part] as Record<string, unknown> | unknown[]
+    const existing = cursor[String(part)]
+    if (!isPlainFormObject(existing) && !Array.isArray(existing)) cursor[String(part)] = typeof nextPart === 'number' ? [] : {}
+    cursor = cursor[String(part)] as Record<string, unknown> | unknown[]
   }
 }
 
 export function flattenFormLeafPaths(value: unknown, prefix = ''): readonly string[] {
   if (isFormLeafValue(value)) return [prefix].filter(Boolean)
   return Object.entries(value as Record<string, unknown>).flatMap(([key, nested]) => {
-    return flattenFormLeafPaths(nested, prefix ? `${prefix}.${key}` : key)
+    return flattenFormLeafPaths(nested, appendFieldPath(prefix, key))
   })
 }
 
@@ -142,13 +149,21 @@ export function buildFormData(value: unknown, path = '', formData: FormData = ne
     return formData
   }
   if (Array.isArray(value)) {
+    if (value.length === 0 && path) formData.append(`${path}[[]]`, '')
     for (const [index, item] of value.entries()) {
       buildFormData(item, `${path}[${isPlainFormObject(item) || Array.isArray(item) ? index : ''}]`, formData)
     }
     return formData
   }
   if (isPlainFormObject(value)) {
-    for (const [key, nested] of Object.entries(value)) buildFormData(nested, path ? `${path}.${key}` : key, formData)
+    const entries = Object.entries(value)
+    if (entries.length === 0 && path) formData.append(`${path}[{}]`, '')
+    for (const [key, nested] of entries) {
+      const memberPath = /^[A-Za-z_$][\w$-]*$/.test(key)
+        ? path ? `${path}.${key}` : key
+        : `${path}[${JSON.stringify(key)}]`
+      buildFormData(nested, memberPath, formData)
+    }
     return formData
   }
   formData.append(path, String(value))

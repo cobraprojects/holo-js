@@ -1,7 +1,7 @@
 import * as v from 'valibot'
 import { exactSizeAction, digitsAction, minAction, maxAction, asPipeItem, stringSchema, numberSchema, booleanSchema, dateSchema, emailAction, urlAction, uuidAction, integerAction } from './compiler-actions'
-import type { FieldRule, FieldDefinition, SchemaInputShape, SupportedRuleFamily, WebFileLike } from './contracts-types'
-import { assertDigitCount, declaredListLimit, isFieldDefinition, isPlainObject, isValidationFieldBuilderLike, isValidationField, normalizeFieldBuilder, isWebFileLike } from './contracts-support'
+import type { FieldRule, FieldDefinition, FieldKind, SchemaInputShape, SupportedRuleFamily, WebFileLike } from './contracts-types'
+import { assertDigitCount, declaredListLimit, isFieldDefinition, isPlainObject, isSafeRecordInput, isValidationFieldBuilderLike, isValidationField, normalizeFieldBuilder, isWebFileLike } from './contracts-support'
 
 import { confirmationFieldKey, createExecutionNode, createOrderedSchemaFactory, executeCustomRule, createFieldExecutionSchema, createShapeExecutionSchema, usesConfirmationOutput, type ExecutionNode, type FieldExecution, type CompiledSchema } from './contracts-execution'
 import { unionBranchIssue } from './contracts-runtime'
@@ -17,9 +17,12 @@ function hasRule(definition: FieldDefinition, name: SupportedRuleFamily): boolea
 }
 
 type SchemaPlan = {
+  readonly kind?: FieldKind
   readonly schema: CompiledSchema | ((node: ExecutionNode) => CompiledSchema)
   readonly hasCustomRules: boolean
 }
+
+type ConstraintAction = v.BaseValidation<unknown, unknown, v.BaseIssue<unknown>>
 
 const rulesRequiringExecution = new Set<SupportedRuleFamily>([
   'required', 'confirmed', 'currentPassword', 'custom', 'customAsync', 'before', 'after', 'beforeOrEqual',
@@ -40,35 +43,45 @@ function makeCompiledArrayItemSchema(plan: SchemaPlan, parent: ExecutionNode): C
   }
 }
 
-function makeUnionAlternative(plan: SchemaPlan, field: ExecutionNode): CompiledSchema {
-  if (typeof plan.schema !== 'function') return plan.schema
-  const compile = plan.schema
+function makeUnionAlternative(plan: SchemaPlan, execution: FieldExecution): CompiledSchema {
   return {
     ...v.unknown(),
     async: true,
     async '~run'(dataset, config) {
-      const node: ExecutionNode = { path: field.path, parent: field.parent, rawInput: field.rawInput, children: [] }
-      const result = await compile(node)['~run'](dataset, config)
-      const issue = result.typed ? await unionBranchIssue(node, result.issues ? undefined : config) : undefined
-      return issue === undefined ? result : v.check(() => false, issue)['~run'](result, config)
+      let node: ExecutionNode | undefined
+      let compiled: CompiledSchema
+      if (typeof plan.schema === 'function') {
+        const field = execution.node
+        node = { path: field.path, parent: field.parent, rawInput: field.rawInput, children: [] }
+        compiled = plan.schema(node)
+      } else {
+        compiled = plan.schema
+      }
+      const result = await compiled['~run'](dataset, config)
+      const issue = node && result.typed ? await unionBranchIssue(node, result.issues ? undefined : config) : undefined
+      if (issue !== undefined) return v.check(() => false, issue)['~run'](result, config)
+      if (result.typed && !result.issues) execution.selectedUnionKind = node?.field?.selectedUnionKind ?? plan.kind
+      return result
     },
   }
 }
 
-function makeConstraintAction(definition: FieldDefinition, rule: FieldRule) {
+function makeConstraintAction(definition: FieldDefinition, rule: FieldRule, outputKind?: FieldKind): ConstraintAction | undefined {
   const value = rule.args[0]
   if (typeof value !== 'number') return undefined
+  let action: ReturnType<typeof minAction> | ReturnType<typeof maxAction> | ReturnType<typeof exactSizeAction> | undefined
   switch (rule.name) {
     case 'min':
-      return asPipeItem(minAction(definition, value, rule.message))
+      action = minAction(definition, value, rule.message, outputKind)
+      break
     case 'max':
-      if (definition.kind !== 'file') return asPipeItem(maxAction(definition, value, rule.message))
+      if (definition.kind !== 'file') action = maxAction(definition, value, rule.message, outputKind)
       break
     case 'size':
-      if (definition.kind !== 'file') return asPipeItem(exactSizeAction(definition, value, rule.message))
+      if (definition.kind !== 'file') action = exactSizeAction(definition, value, rule.message, outputKind)
       break
   }
-  return undefined
+  return action as ConstraintAction | undefined
 }
 
 function makeListLimitSchema(definition: FieldDefinition): CompiledSchema {
@@ -79,6 +92,26 @@ function makeListLimitSchema(definition: FieldDefinition): CompiledSchema {
     if (action) actions.push(action)
   }
   return v.pipeAsync(v.unknown(), ...actions)
+}
+
+function withCollectionLimit(definition: FieldDefinition, schema: CompiledSchema): CompiledSchema {
+  const limit = declaredListLimit(definition)
+  if (limit === undefined) return schema
+  const limitSchema = makeListLimitSchema(definition)
+  return {
+    ...v.unknown(),
+    async: true,
+    async '~run'(dataset, config) {
+      const size = definition.kind === 'array' && Array.isArray(dataset.value)
+        ? dataset.value.length
+        : definition.kind === 'record' && isSafeRecordInput(dataset.value) ? Object.keys(dataset.value).length : undefined
+      if (size !== undefined && size > limit) {
+        const result = await limitSchema['~run'](dataset, config)
+        return Object.assign(result, { typed: false as const })
+      }
+      return schema['~run'](dataset, config)
+    },
+  }
 }
 
 function makeBaseSchema(definition: FieldDefinition, executionFor?: (dataset: object) => FieldExecution, itemPlan?: SchemaPlan, alternatives: readonly SchemaPlan[] = []): CompiledSchema {
@@ -93,14 +126,35 @@ function makeBaseSchema(definition: FieldDefinition, executionFor?: (dataset: ob
       return dateSchema(definition.typeMessage)
     case 'file':
       return v.custom<WebFileLike>(value => isWebFileLike(value), 'The selected file must be a file.')
+    case 'record': {
+      if (!executionFor || !itemPlan) throw new Error('Validation record execution is missing.')
+      const recordInput = v.custom<Record<string, unknown>>(isSafeRecordInput, 'This field must be an object with safe keys.')
+      return withCollectionLimit(definition, {
+        ...v.unknown(),
+        async: true,
+        async '~run'(dataset, config) {
+          const checked = recordInput['~run'](dataset, config)
+          if (!checked.typed) return checked
+          const node = executionFor(dataset).node
+          const entries = Object.keys(checked.value).map(key => ({
+            key,
+            confirmationKey: definition.item && isFieldDefinition(definition.item) && unionUsesConfirmationOutput(definition.item)
+              ? confirmationFieldKey(key) : undefined,
+            schema: typeof itemPlan.schema === 'function' ? itemPlan.schema(createExecutionNode(node, key)) : itemPlan.schema,
+          }))
+          const compiled = v.objectAsync(compileShapeEntries(entries, node, itemPlan.hasCustomRules))
+          return createShapeExecutionSchema(compiled, node)['~run'](dataset, config)
+        },
+      })
+    }
     case 'union': {
       if (!executionFor) throw new Error('Validation union execution is missing.')
       return {
         ...v.unknown(),
         async: true,
         async '~run'(dataset, config) {
-          const node = executionFor(dataset).node
-          const branches = alternatives.map(plan => makeUnionAlternative(plan, node))
+          const execution = executionFor(dataset)
+          const branches = alternatives.map(plan => makeUnionAlternative(plan, execution))
           const result = await v.unionAsync(branches, 'This field must match one of the allowed types.')['~run'](dataset, config)
           return Object.assign(dataset, result)
         },
@@ -109,22 +163,16 @@ function makeBaseSchema(definition: FieldDefinition, executionFor?: (dataset: ob
     case 'array': {
       if (!executionFor) throw new Error('Validation array execution is missing.')
       if (!itemPlan) throw new Error('Validation array item plan is missing.')
-      const listLimit = declaredListLimit(definition)
-      const listLimitSchema = listLimit === undefined ? undefined : makeListLimitSchema(definition)
-      return {
+      return withCollectionLimit(definition, {
         ...v.unknown(),
         async: true,
         async '~run'(dataset, config) {
-          if (listLimit !== undefined && listLimitSchema && Array.isArray(dataset.value) && dataset.value.length > listLimit) {
-            const limited = await listLimitSchema['~run'](dataset, config)
-            return Object.assign(limited, { typed: false as const })
-          }
           const node = executionFor(dataset).node
           const item = makeCompiledArrayItemSchema(itemPlan, node)
           const compiledItem = itemPlan.hasCustomRules ? createOrderedSchemaFactory()(item) : item
           return v.arrayAsync(compiledItem, 'This field must be a list.')['~run'](dataset, config)
         },
-      }
+      })
     }
   }
 }
@@ -149,7 +197,20 @@ function compileFieldPipeline(definition: FieldDefinition, executionFor?: (datas
       case 'max':
       case 'size': {
         const action = makeConstraintAction(definition, rule)
-        if (action) actions.push(action)
+        if (action) {
+          const recordAction = definition.kind === 'union' && executionFor ? makeConstraintAction(definition, rule, 'record') : undefined
+          if (recordAction && executionFor) {
+            const unionAction: ConstraintAction = {
+              ...action,
+              '~run'(dataset, config) {
+                return (executionFor(dataset).selectedUnionKind === 'record' ? recordAction : action)['~run'](dataset, config)
+              },
+            }
+            actions.push(unionAction)
+          } else {
+            actions.push(action)
+          }
+        }
         break
       }
       case 'digits':
@@ -248,17 +309,17 @@ function compileFieldPipeline(definition: FieldDefinition, executionFor?: (datas
 
 function compileFieldPlan(definition: FieldDefinition, strict = false): SchemaPlan {
   const item = definition.item
-  const itemPlan = definition.kind !== 'array' ? undefined : !item
+  const itemPlan = definition.kind !== 'array' && definition.kind !== 'record' ? undefined : !item
     ? { schema: v.unknown(), hasCustomRules: false }
     : isFieldDefinition(item) ? compileFieldPlan(item, strict) : compileShapePlan(item, strict)
   const alternatives = definition.alternatives?.map(alternative => compileFieldPlan(alternative, true))
   const hasCustomRules = definition.rules.some(rule => rule.name === 'custom' || rule.name === 'customAsync')
     || (itemPlan?.hasCustomRules ?? false)
     || (alternatives?.some(plan => plan.hasCustomRules) ?? false)
-  const needsExecution = definition.kind === 'array' || definition.kind === 'union'
+  const needsExecution = definition.kind === 'array' || definition.kind === 'record' || definition.kind === 'union'
     || definition.rules.some(rule => rulesRequiringExecution.has(rule.name)
       || (definition.kind === 'file' && (rule.name === 'max' || rule.name === 'size')))
-  if (!needsExecution) return { schema: compileFieldPipeline(definition), hasCustomRules }
+  if (!needsExecution) return { kind: definition.kind, schema: compileFieldPipeline(definition), hasCustomRules }
 
   const executions = new WeakMap<object, FieldExecution>()
   const compiled = compileFieldPipeline(definition, dataset => {
@@ -267,6 +328,7 @@ function compileFieldPlan(definition: FieldDefinition, strict = false): SchemaPl
     return execution
   }, itemPlan, alternatives)
   return {
+    kind: definition.kind,
     hasCustomRules,
     schema: node => createFieldExecutionSchema(definition, node, (execution, dataset) => {
       executions.set(dataset, execution)

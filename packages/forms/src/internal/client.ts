@@ -1,3 +1,4 @@
+import { appendFieldPath, formatFieldPath, isFieldPathWithin, normalizeFieldPath } from '@holo-js/validation/internal/error-bag'
 import type {
   FormFailureInput,
   FormFailurePayload,
@@ -23,12 +24,14 @@ import {
   type ValidationSchema,
   type WebFileLike,
   safeParse,
+  validationInternals,
 } from '@holo-js/validation'
 import { getClientCsrfConfig, getClientCsrfField } from '../client-security'
 import { validationExceptionToFailure } from './validation-exception'
 import { FormClientState } from './state'
 import { normalizeHoloHttpError } from '@holo-js/kernel/http-errors'
 export { FormClientState, collectFormDirtyPaths } from './state'
+export { getFormValueAtPath } from './formValues'
 export { sanitizeFlashedInput } from '../sensitiveInput'
 import {
   buildFormData,
@@ -354,14 +357,38 @@ export async function runWithBrowserFormElement<TData, TSuccess>(
   return await formClient.submit()
 }
 
+function collectNativeFieldPaths(names: Iterable<string>): {
+  readonly paths: ReadonlySet<string>
+  readonly appendedArrays: readonly string[]
+} {
+  const paths = new Set<string>()
+  const appendedArrays = new Set<string>()
+  for (const name of names) {
+    try {
+      let path = ''
+      const inputPath = name.endsWith('[{}]') || name.endsWith('[[]]') ? name.slice(0, -4) : name
+      for (const token of validationInternals.parseInputPath(inputPath)) {
+        if (token === '') {
+          if (path) appendedArrays.add(path)
+          break
+        }
+        path = appendFieldPath(path, typeof token === 'object' ? token.key : token)
+        paths.add(path)
+      }
+    } catch {
+      continue
+    }
+  }
+  return { paths, appendedArrays: [...appendedArrays] }
+}
+
 function collectErrorsForPath(
   flattenedErrors: Record<string, readonly string[]>,
   path: string,
 ): readonly string[] {
   const direct = flattenedErrors[path] ?? []
-  const prefix = `${path}.`
   const nested = Object.entries(flattenedErrors)
-    .filter(([key]) => key.startsWith(prefix))
+    .filter(([key]) => key !== path && isFieldPathWithin(key, path))
     .flatMap(([, messages]) => messages)
 
   return direct.length > 0 || nested.length > 0
@@ -436,7 +463,7 @@ function buildFieldsTree<TData>(
   }
 
   const entries = Object.entries(source as Record<string, unknown>).map(([key, value]) => {
-    const next = prefix ? `${prefix}.${key}` : key
+    const next = appendFieldPath(prefix, key)
     return [key, buildFieldsTree(state, resolveSchema, value, validateOn, next)]
   })
 
@@ -782,9 +809,18 @@ export function createFormClient<TSchema extends ValidationSchema, TSuccess = un
       const liveFormData = getActiveBrowserFormData(liveForm)
       const formData = liveFormData ?? buildFormData(state.values)
       if (liveFormData) {
-        const nativeFields = new Set([...liveFormData.keys()].map(name => name.replace(/\[\d+\]$/, '[]')))
+        const nativeNames = [...liveFormData.keys()]
+        const nativeFields = new Set(nativeNames.map(name => name.replace(/\[\d+\]$/, '[]')))
+        let nativePaths: ReturnType<typeof collectNativeFieldPaths> | undefined
         for (const [name, value] of buildFormData(state.values)) {
-          if (!nativeFields.has(name)) formData.append(name, value)
+          if (nativeFields.has(name)) continue
+          if (name.endsWith('[{}]') || name.endsWith('[[]]')) {
+            nativePaths ??= collectNativeFieldPaths(nativeNames)
+            const parent = formatFieldPath(validationInternals.parseInputPath(name.slice(0, -4))
+              .map(token => typeof token === 'object' ? token.key : token))
+            if (nativePaths.paths.has(parent) || nativePaths.appendedArrays.some(path => isFieldPathWithin(parent, path))) continue
+          }
+          formData.append(name, value)
         }
       }
       const localSubmission = liveFormData
@@ -875,7 +911,7 @@ export function createFormClient<TSchema extends ValidationSchema, TSuccess = un
     async setValue(path: string, value: unknown) {
       state.edit(path, value)
 
-      if (validateOn === 'change' && fieldPaths.includes(path)) {
+      if (validateOn === 'change' && fieldPaths.some(fieldPath => isFieldPathWithin(normalizeFieldPath(path), fieldPath))) {
         await runValidation()
         return
       }

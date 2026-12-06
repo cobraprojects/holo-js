@@ -39,6 +39,45 @@ globalThis.mountInvitation = () => {
   document.body.append(container)
   createRoot(container).render(createElement(Invitation))
 }
+globalThis.submitRecordForm = async () => {
+  const definition = schema({ metadata: field.record(field.string().required()) })
+  const form = createFormClient(definition, {
+    initialValues: { metadata: { color: 'blue' } },
+    submitter: ({ values, formData }) => ({ ok: true, status: 200, data: { values, entries: Object.fromEntries(formData) } }),
+  })
+  await form.setValue('metadata', { color: '', size: 'large' })
+  const invalid = await form.submit()
+  const error = form.errors.first('metadata.color')
+  await form.setValue('metadata', { color: 'green', size: 'large' })
+  await form.setValue('metadata["a.b"]', '')
+  const literalInvalid = await form.submit()
+  const literalError = form.errors.first('metadata["a.b"]')
+  await form.setValue('metadata["a.b"]', 'dot')
+  return { invalid: invalid.valid, error, literalInvalid: literalInvalid.valid, literalError, submitted: await form.submit() }
+}
+globalThis.submitEmptyNativeContainer = async (parent, controlName, mode = 'record') => {
+  const element = document.createElement('form')
+  if (controlName) {
+    const input = document.createElement('input')
+    input.name = controlName
+    input.value = controlName.endsWith('[{}]') || controlName.endsWith('[[]]') ? '' : 'blue'
+    element.append(input)
+  }
+  document.body.append(element)
+  try {
+    const array = field.array(field.string())
+    const record = field.record(mode === 'array-values' || mode === 'empty-array-member' ? array : field.string())
+    const definition = mode === 'records-array' ? field.array(record) : mode === 'array' ? array : record
+    const initial = mode === 'records-array' ? [{}] : mode === 'array' ? [] : mode === 'empty-array-member' ? { tags: [] } : {}
+    const form = createFormClient(schema({ [parent]: definition }), {
+      initialValues: { [parent]: initial },
+      submitter: ({ values, formData }) => ({ ok: true, status: 200, data: { values, entries: Object.fromEntries(formData) } }),
+    })
+    return await runWithBrowserFormElement(form, element)
+  } finally {
+    element.remove()
+  }
+}
 globalThis.submitEndpointForm = async (apiUrl) => {
   const form = createFormClient(schema({ email: field.string().required().email() }), {
     action: apiUrl + '/contact', credentials: 'include', csrf: { endpoint: apiUrl + '/csrf' },
@@ -122,7 +161,7 @@ globalThis.submitNativeConcurrentForms = async () => {
 }
 
 `)
-execFileSync('bun', ['build', entry, '--target=browser', '--define', 'process.env.NODE_ENV="production"', '--define', 'process.env={}', '--outfile', bundle], { cwd: root, stdio: 'pipe' })
+execFileSync('bun', ['build', entry, '--conditions=@holo-js/source', '--target=browser', '--define', 'process.env.NODE_ENV="production"', '--define', 'process.env={}', '--outfile', bundle], { cwd: root, stdio: 'pipe' })
 const javascript = await readFile(bundle)
 const server = createServer((request, response) => {
   if (request.url === '/client.js') {
@@ -141,6 +180,64 @@ const browser = await chromium.launch({ headless: true })
 
 try {
   await test('forms use native browser cookies and native FormData', { concurrency: 3 }, async suite => {
+    await suite.test('validates dynamic records and serializes their members in the browser', async () => {
+      const page = await browser.newPage()
+      try {
+        await page.goto(url)
+        await page.waitForFunction(() => typeof globalThis.submitRecordForm === 'function')
+        const result = await page.evaluate(() => globalThis.submitRecordForm())
+        assert.equal(result.invalid, false)
+        assert.equal(result.error, 'This field is required.')
+        assert.equal(result.literalInvalid, false)
+        assert.equal(result.literalError, 'This field is required.')
+        assert.equal(result.submitted.ok, true)
+        assert.deepEqual(result.submitted.data, {
+          values: { metadata: { color: 'green', size: 'large', 'a.b': 'dot' } },
+          entries: { 'metadata.color': 'green', 'metadata.size': 'large', 'metadata["a.b"]': 'dot' },
+        })
+      } finally {
+        await page.close()
+      }
+    })
+    await suite.test('merges native container members without conflicting empty markers', async () => {
+      const page = await browser.newPage()
+      try {
+        await page.goto(url)
+        for (const [parent, controlName, member, mode = 'record'] of [
+          ['metadata', 'metadata.color', 'color'],
+          ['metadata', 'metadata[color]', 'color'],
+          ['metadata', '["metadata"].color', 'color'],
+          ['meta.data', '["meta.data"][color]', 'color'],
+          ['metadata', 'metadata["a.b"]', 'a.b'],
+          ['metadata', 'metadata.tags[]', 'tags', 'array-values'],
+          ['metadata', 'metadata.tags[]', 'tags', 'empty-array-member'],
+          ['metadata', '["metadata"][tags][]', 'tags', 'empty-array-member'],
+          ['metadata', 'metadata[]', '', 'array'],
+          ['metadata', 'metadata[00]', '', 'array'],
+          ['items', 'items[][name]', 'name', 'records-array'],
+          ['items', 'items[00][name]', 'name', 'records-array'],
+        ]) {
+          const result = await page.evaluate(({ parent, controlName, mode }) => globalThis.submitEmptyNativeContainer(parent, controlName, mode), { parent, controlName, mode })
+          assert.deepEqual(result, { ok: true, status: 200, data: {
+            values: { [parent]: mode === 'records-array' ? [{ [member]: 'blue' }] : mode === 'array' ? ['blue'] : { [member]: mode === 'array-values' || mode === 'empty-array-member' ? ['blue'] : 'blue' } },
+            entries: { [controlName]: 'blue' },
+          } }, controlName)
+        }
+        for (const [mode, marker, value] of [['record', '[{}]', {}], ['array', '[[]]', []]]) {
+          const name = '["metadata"]' + marker
+          const result = await page.evaluate(({ name, mode }) => globalThis.submitEmptyNativeContainer('metadata', name, mode), { name, mode })
+          assert.deepEqual(result, { ok: true, status: 200, data: { values: { metadata: value }, entries: { [name]: '' } } })
+        }
+        const emptyArray = await page.evaluate(() => globalThis.submitEmptyNativeContainer('metadata', null, 'array'))
+        assert.deepEqual(emptyArray, { ok: true, status: 200, data: { values: { metadata: [] }, entries: { 'metadata[[]]': '' } } })
+        const unrelated = await page.evaluate(() => globalThis.submitEmptyNativeContainer('metadata', ' metadata.color'))
+        assert.deepEqual(unrelated, { ok: true, status: 200, data: { values: { metadata: {} }, entries: { ' metadata.color': 'blue', 'metadata[{}]': '' } } })
+        const empty = await page.evaluate(() => globalThis.submitEmptyNativeContainer('metadata', null))
+        assert.deepEqual(empty, { ok: true, status: 200, data: { values: { metadata: {} }, entries: { 'metadata[{}]': '' } } })
+      } finally {
+        await page.close()
+      }
+    })
     await suite.test('defers currentPassword to the server without skipping other browser rules', async () => {
       const page = await browser.newPage()
       try {
