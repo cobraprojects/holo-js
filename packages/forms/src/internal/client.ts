@@ -1,3 +1,4 @@
+import { appendFieldPath, isFieldPathWithin, normalizeFieldPath } from '@holo-js/validation/internal/error-bag'
 import type {
   FormFailureInput,
   FormFailurePayload,
@@ -29,6 +30,7 @@ import { validationExceptionToFailure } from './validation-exception'
 import { FormClientState } from './state'
 import { normalizeHoloHttpError } from '@holo-js/kernel/http-errors'
 export { FormClientState, collectFormDirtyPaths } from './state'
+export { getFormValueAtPath } from './formValues'
 export { sanitizeFlashedInput } from '../sensitiveInput'
 import {
   buildFormData,
@@ -359,9 +361,8 @@ function collectErrorsForPath(
   path: string,
 ): readonly string[] {
   const direct = flattenedErrors[path] ?? []
-  const prefix = `${path}.`
   const nested = Object.entries(flattenedErrors)
-    .filter(([key]) => key.startsWith(prefix))
+    .filter(([key]) => key !== path && isFieldPathWithin(key, path))
     .flatMap(([, messages]) => messages)
 
   return direct.length > 0 || nested.length > 0
@@ -436,7 +437,7 @@ function buildFieldsTree<TData>(
   }
 
   const entries = Object.entries(source as Record<string, unknown>).map(([key, value]) => {
-    const next = prefix ? `${prefix}.${key}` : key
+    const next = appendFieldPath(prefix, key)
     return [key, buildFieldsTree(state, resolveSchema, value, validateOn, next)]
   })
 
@@ -875,7 +876,7 @@ export function createFormClient<TSchema extends ValidationSchema, TSuccess = un
     async setValue(path: string, value: unknown) {
       state.edit(path, value)
 
-      if (validateOn === 'change' && fieldPaths.includes(path)) {
+      if (validateOn === 'change' && fieldPaths.some(fieldPath => isFieldPathWithin(normalizeFieldPath(path), fieldPath))) {
         await runValidation()
         return
       }

@@ -49,7 +49,11 @@ globalThis.submitRecordForm = async () => {
   const invalid = await form.submit()
   const error = form.errors.first('metadata.color')
   await form.setValue('metadata', { color: 'green', size: 'large' })
-  return { invalid: invalid.valid, error, submitted: await form.submit() }
+  await form.setValue('metadata["a.b"]', '')
+  const literalInvalid = await form.submit()
+  const literalError = form.errors.first('metadata["a.b"]')
+  await form.setValue('metadata["a.b"]', 'dot')
+  return { invalid: invalid.valid, error, literalInvalid: literalInvalid.valid, literalError, submitted: await form.submit() }
 }
 globalThis.submitEndpointForm = async (apiUrl) => {
   const form = createFormClient(schema({ email: field.string().required().email() }), {
@@ -161,10 +165,12 @@ try {
         const result = await page.evaluate(() => globalThis.submitRecordForm())
         assert.equal(result.invalid, false)
         assert.equal(result.error, 'This field is required.')
+        assert.equal(result.literalInvalid, false)
+        assert.equal(result.literalError, 'This field is required.')
         assert.equal(result.submitted.ok, true)
         assert.deepEqual(result.submitted.data, {
-          values: { metadata: { color: 'green', size: 'large' } },
-          entries: { 'metadata.color': 'green', 'metadata.size': 'large' },
+          values: { metadata: { color: 'green', size: 'large', 'a.b': 'dot' } },
+          entries: { 'metadata.color': 'green', 'metadata.size': 'large', 'metadata["a.b"]': 'dot' },
         })
       } finally {
         await page.close()

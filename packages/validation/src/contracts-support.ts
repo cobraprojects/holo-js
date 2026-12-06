@@ -16,6 +16,8 @@ import {
 } from './contracts-types'
 import { UNSAFE_PATH_SEGMENTS, buildErrorTree, createErrorBag, createObjectContainer, hasOwnContainerValue, isPlainObject } from './error-bag'
 
+import { formatFieldPath } from './field-path'
+
 export { buildErrorTree, createErrorBag, isPlainObject }
 
 export function isSafeRecordInput(value: unknown): value is Record<string, unknown> {
@@ -194,18 +196,18 @@ export function normalizeIssuePath(issue: { readonly path?: readonly unknown[] }
 
       if (isPlainObject(segment) && 'key' in segment) {
         const key = segment.key
-        return typeof key === 'string' || typeof key === 'number' ? String(key) : ''
+        return typeof key === 'string' || typeof key === 'number' ? key : undefined
       }
 
-      return ''
+      return undefined
     })
-    .filter(Boolean)
+    .filter(segment => segment !== undefined)
 
-  return segments.join('.')
+  return formatFieldPath(segments)
 }
 
 export function issuesToFlat(issues: ReadonlyArray<StandardSchemaV1Issue>): Record<string, string[]> {
-  const flat: Record<string, string[]> = {}
+  const flat = Object.create(null) as Record<string, string[]>
   for (const issue of issues) {
     const path = normalizeIssuePath(issue) /* v8 ignore next */ || '_root'
     flat[path] ??= []
@@ -230,8 +232,10 @@ function pathToken(segment: string): string | number | '' {
   return segment
 }
 
-function parsePathTokens(path: string): readonly (string | number | '')[] {
-  const tokens: (string | number | '')[] = []
+type InputPathToken = string | number | { readonly key: string }
+
+function parsePathTokens(path: string): readonly InputPathToken[] {
+  const tokens: InputPathToken[] = []
   let index = 0
 
   while (index < path.length) {
@@ -246,6 +250,22 @@ function parsePathTokens(path: string): readonly (string | number | '')[] {
     }
 
     if (char === '[') {
+      if (path[index + 1] === '"') {
+        const quoted = /^\["(?:[^"\\]|\\.)*"\]/.exec(path.slice(index))?.[0]
+        if (!quoted) throw new MalformedInputError(INVALID_FIELD_NAME)
+        let key: unknown
+        try {
+          key = JSON.parse(quoted.slice(1, -1))
+        } catch {
+          throw new MalformedInputError(INVALID_FIELD_NAME)
+        }
+        if (typeof key !== 'string' || key.split('.').some(segment => UNSAFE_PATH_SEGMENTS.has(segment.trim()))) {
+          throw new MalformedInputError(INVALID_FIELD_NAME)
+        }
+        tokens.push({ key })
+        index += quoted.length
+        continue
+      }
       const close = path.indexOf(']', index + 1)
       if (close === -1) {
         throw new MalformedInputError(INVALID_FIELD_NAME)
@@ -276,7 +296,7 @@ type SlotKind = 'value' | 'appended' | 'indexed' | 'object'
 
 const slotKinds = new WeakMap<object, SlotKind>()
 
-function slotKindFor(next: string | number | '' | undefined): SlotKind {
+function slotKindFor(next: InputPathToken | undefined): SlotKind {
   if (next === undefined) return 'value'
   if (typeof next === 'number') return 'indexed'
   return next === '' ? 'appended' : 'object'
@@ -359,12 +379,13 @@ export function assignNestedValue(
   let cursor: Container = target
 
   for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]
+    const rawToken = tokens[index]
+    const token = typeof rawToken === 'object' ? rawToken.key : rawToken
     const next = tokens[index + 1]
     const last = index === tokens.length - 1
     const requested = slotKindFor(next)
 
-    if (Array.isArray(cursor) && token === '') {
+    if (Array.isArray(cursor) && rawToken === '') {
       repeatedFormValues.delete(cursor)
       if (last) {
         cursor.push(value)
@@ -433,7 +454,12 @@ export function normalizeFormData(input: FormData | URLSearchParams): Record<str
   }
 
   for (const [key, value] of input.entries()) {
-    assignNestedValue(output, key, value, indexes, entryCount)
+    if (key.endsWith('[{}]')) {
+      if (value !== '') throw new MalformedInputError(INVALID_FIELD_NAME)
+      assignNestedValue(output, key.slice(0, -4), createObjectContainer(), indexes, entryCount)
+    } else {
+      assignNestedValue(output, key, value, indexes, entryCount)
+    }
   }
 
   for (const recorded of indexes.values()) {
@@ -580,6 +606,8 @@ export function coerceFieldValue(definition: FieldDefinition, value: unknown): u
   if (definition.kind === 'record') {
     const item = definition.item
     if (!isSafeRecordInput(value) || !isFieldDefinition(item)) return value
+    const limit = declaredListLimit(definition)
+    if (limit !== undefined && Object.keys(value).length > limit) return value
     return Object.fromEntries(Object.entries(value).map(([key, member]) => [key, coerceFieldValue(item, member)]))
   }
 

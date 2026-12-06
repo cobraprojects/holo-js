@@ -81,6 +81,26 @@ function makeListLimitSchema(definition: FieldDefinition): CompiledSchema {
   return v.pipeAsync(v.unknown(), ...actions)
 }
 
+function withCollectionLimit(definition: FieldDefinition, schema: CompiledSchema): CompiledSchema {
+  const limit = declaredListLimit(definition)
+  if (limit === undefined) return schema
+  const limitSchema = makeListLimitSchema(definition)
+  return {
+    ...v.unknown(),
+    async: true,
+    async '~run'(dataset, config) {
+      const size = definition.kind === 'array' && Array.isArray(dataset.value)
+        ? dataset.value.length
+        : definition.kind === 'record' && isSafeRecordInput(dataset.value) ? Object.keys(dataset.value).length : undefined
+      if (size !== undefined && size > limit) {
+        const result = await limitSchema['~run'](dataset, config)
+        return Object.assign(result, { typed: false as const })
+      }
+      return schema['~run'](dataset, config)
+    },
+  }
+}
+
 function makeBaseSchema(definition: FieldDefinition, executionFor?: (dataset: object) => FieldExecution, itemPlan?: SchemaPlan, alternatives: readonly SchemaPlan[] = []): CompiledSchema {
   switch (definition.kind) {
     case 'string':
@@ -96,7 +116,7 @@ function makeBaseSchema(definition: FieldDefinition, executionFor?: (dataset: ob
     case 'record': {
       if (!executionFor || !itemPlan) throw new Error('Validation record execution is missing.')
       const recordInput = v.custom<Record<string, unknown>>(isSafeRecordInput, 'This field must be an object with safe keys.')
-      return {
+      return withCollectionLimit(definition, {
         ...v.unknown(),
         async: true,
         async '~run'(dataset, config) {
@@ -112,7 +132,7 @@ function makeBaseSchema(definition: FieldDefinition, executionFor?: (dataset: ob
           const compiled = v.objectAsync(compileShapeEntries(entries, node, itemPlan.hasCustomRules))
           return createShapeExecutionSchema(compiled, node)['~run'](dataset, config)
         },
-      }
+      })
     }
     case 'union': {
       if (!executionFor) throw new Error('Validation union execution is missing.')
@@ -130,22 +150,16 @@ function makeBaseSchema(definition: FieldDefinition, executionFor?: (dataset: ob
     case 'array': {
       if (!executionFor) throw new Error('Validation array execution is missing.')
       if (!itemPlan) throw new Error('Validation array item plan is missing.')
-      const listLimit = declaredListLimit(definition)
-      const listLimitSchema = listLimit === undefined ? undefined : makeListLimitSchema(definition)
-      return {
+      return withCollectionLimit(definition, {
         ...v.unknown(),
         async: true,
         async '~run'(dataset, config) {
-          if (listLimit !== undefined && listLimitSchema && Array.isArray(dataset.value) && dataset.value.length > listLimit) {
-            const limited = await listLimitSchema['~run'](dataset, config)
-            return Object.assign(limited, { typed: false as const })
-          }
           const node = executionFor(dataset).node
           const item = makeCompiledArrayItemSchema(itemPlan, node)
           const compiledItem = itemPlan.hasCustomRules ? createOrderedSchemaFactory()(item) : item
           return v.arrayAsync(compiledItem, 'This field must be a list.')['~run'](dataset, config)
         },
-      }
+      })
     }
   }
 }

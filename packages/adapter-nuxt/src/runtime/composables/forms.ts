@@ -1,3 +1,4 @@
+import { appendFieldPath, createObjectContainer } from '@holo-js/validation/internal/error-bag'
 import { onScopeDispose, reactive, shallowRef, watchEffect } from 'vue'
 import { useCookie } from '#app'
 import { normalizeHoloHttpError } from '@holo-js/adapter-shared/client'
@@ -8,6 +9,7 @@ import {
   type UseFormOptions,
   type UseFormResult,
   createFormClient,
+  getFormValueAtPath as getValueAtPath,
 } from '@holo-js/forms/internal/client'
 import { renderNuxtClientHttpErrorPage } from './client-errors'
 import { isPlainObject } from './object'
@@ -179,21 +181,6 @@ export function useValidationErrors<TData = Record<string, unknown>>(
   return createErrorBag<TData>(payload.errors)
 }
 
-function getValueAtPath(root: unknown, path: string): unknown {
-  const parts = path.split('.').map(part => part.trim()).filter(Boolean)
-  let cursor = root
-
-  for (const part of parts) {
-    if (!isPlainObject(cursor) && !Array.isArray(cursor)) {
-      return undefined
-    }
-
-    cursor = (cursor as Record<string, unknown>)[part]
-  }
-
-  return cursor
-}
-
 function createArrayMutationView(
   source: readonly unknown[],
   path: string,
@@ -309,13 +296,13 @@ function syncValuesView(
   }
 
   for (const key of Object.keys(target)) {
-    if (!(key in source)) {
+    if (!Object.hasOwn(source, key)) {
       delete target[key]
     }
   }
 
   for (const [key, item] of Object.entries(source)) {
-    const path = prefix ? `${prefix}.${key}` : key
+    const path = appendFieldPath(prefix, key)
     const current = target[key]
 
     if (Array.isArray(item)) {
@@ -336,11 +323,17 @@ function syncValuesView(
       continue
     }
 
-    if (!isPlainObject(current)) {
-      target[key] = {}
-    }
+    const view = isPlainObject(current) && current !== item ? current : createObjectContainer()
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: true,
+      get: () => view,
+      set(nextValue: unknown) {
+        void getForm().setValue(path, nextValue)
+      },
+    })
 
-    syncValuesView(target[key] as Record<string, unknown>, item, getForm, version, arrayCache, path)
+    syncValuesView(view, item, getForm, version, arrayCache, path)
   }
 }
 
@@ -351,7 +344,7 @@ export function useForm<TSchema extends ValidationSchema, TSuccess = unknown>(
   const form = shallowRef<UseFormResult<InferFormData<TSchema>, TSuccess, InferFormFieldTree<TSchema>> | undefined>(undefined)
   const version = shallowRef(0)
   let versionCounter = 0
-  const rawValues: Record<string, unknown> = {}
+  const rawValues = createObjectContainer()
   const values = reactive(rawValues) as InferFormData<TSchema>
   const arrayCache = new WeakMap<readonly unknown[], unknown[]>()
   let activeForm: FormValuesBridge

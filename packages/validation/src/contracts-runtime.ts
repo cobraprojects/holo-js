@@ -13,7 +13,6 @@ import {
   type FieldRule,
 } from './contracts-types'
 import {
-  appendIssues,
   coerceFieldValue,
   coerceShapeInput,
   createErrorBag,
@@ -60,28 +59,24 @@ function isSameLocalDay(left: Date, right: Date): boolean {
     && left.getDate() === right.getDate()
 }
 
-function toIssuePath(path: readonly string[]): string {
-  return path.join('.')
+type ExecutionIssues = Map<string, { readonly path: readonly string[]; readonly messages: string[] }>
+
+function issueMessages(issues: ExecutionIssues, path: readonly string[]): string[] {
+  const key = JSON.stringify(path)
+  let entry = issues.get(key)
+  if (!entry) {
+    entry = { path, messages: [] }
+    issues.set(key, entry)
+  }
+  return entry.messages
 }
 
-function pushIssue(
-  issues: Record<string, string[]>,
-  path: readonly string[],
-  message: string,
-): void {
-  const key = toIssuePath(path) || '_root'
-  issues[key] ??= []
-  issues[key].push(message)
+function pushIssue(issues: ExecutionIssues, path: readonly string[], message: string): void {
+  issueMessages(issues, path).push(message)
 }
 
-function prependIssue(
-  issues: Record<string, string[]>,
-  path: readonly string[],
-  message: string,
-): void {
-  const key = toIssuePath(path) || '_root'
-  issues[key] ??= []
-  issues[key].unshift(message)
+function prependIssue(issues: ExecutionIssues, path: readonly string[], message: string): void {
+  issueMessages(issues, path).unshift(message)
 }
 
 function formatByteSizeLimit(value: number | string, bytes: number): string {
@@ -103,13 +98,13 @@ function hasOwnProperty(value: Record<string, unknown>, key: string): boolean {
 
 function applyFieldChecks(
   execution: FieldExecution,
-  issues: Record<string, string[]>,
+  issues: ExecutionIssues,
 ): void {
   const path = execution.node.path
   const { definition, shapeValue: shapeRuleValue } = execution
   const requiredRule = getRule(definition, 'required')
   if (requiredRule && execution.requiredMissing) {
-    delete issues[toIssuePath(path) || '_root']
+    issues.delete(JSON.stringify(path))
     prependIssue(issues, path, resolveRuleMessage(requiredRule, 'This field is required.'))
     return
   }
@@ -242,7 +237,7 @@ function checkExecutionConfirmations(field: FieldExecution, rawInput: unknown, d
 function applyExecutionChecks(
   node: ExecutionNode,
   rawInput: unknown,
-  issues: Record<string, string[]>,
+  issues: ExecutionIssues,
   deferOutput = false,
 ): void {
   if (node.field) {
@@ -266,9 +261,9 @@ export async function unionBranchIssue(
     usesConfirmationOutput(field.definition, rule))
     ? { config, resolveConfirmation, field }
     : undefined
-  const issues: Record<string, string[]> = {}
+  const issues: ExecutionIssues = new Map()
   applyExecutionChecks(node, root.rawInput, issues, deferred !== undefined)
-  const issue = Object.values(issues)[0]?.[0]
+  const issue = issues.values().next().value?.messages[0]
   if (issue !== undefined || !deferred) return issue
 
   await deferred.resolveConfirmation(node.path.at(-1) ?? '_value', deferred.config)
@@ -283,29 +278,33 @@ async function runValidation(
   coerced: unknown,
   rawInput: unknown,
   compile: (node: ExecutionNode) => CompiledSchema,
-): Promise<{ success: boolean; output: unknown; issues: Record<string, string[]> }> {
+): Promise<{ success: boolean; output: unknown; issues: ExecutionIssues }> {
   const execution = createExecutionNode()
   execution.rawInput = rawInput
   const compiled = compile(execution)
   const result = await v.safeParseAsync(compiled, coerced)
-  const issues: Record<string, string[]> = {}
+  const issues: ExecutionIssues = new Map()
 
   if (!result.success) {
-    appendIssues(issues, result.issues.filter(issue => issue.type !== 'raw_check'))
+    for (const issue of result.issues) {
+      if (issue.type !== 'raw_check') {
+        pushIssue(issues, issue.path?.map(segment => String(segment.key)) ?? [], issue.message)
+      }
+    }
   }
 
   applyExecutionChecks(execution, rawInput, issues)
 
-  return { success: Object.keys(issues).length === 0, output: result.output, issues }
+  return { success: issues.size === 0, output: result.output, issues }
 }
 
-export function flatToStandardIssues(flat: Record<string, string[]>): StandardSchemaV1Issue[] {
+export function executionIssuesToStandardIssues(flat: ExecutionIssues): StandardSchemaV1Issue[] {
   const issues: StandardSchemaV1Issue[] = []
-  for (const [path, messages] of Object.entries(flat)) {
+  for (const { path, messages } of flat.values()) {
     for (const message of messages) {
       issues.push({
         message,
-        path: path === '_root' ? undefined : path.split('.').map(key => ({ key })),
+        path: path.length ? path.map(key => ({ key })) : undefined,
       })
     }
   }
@@ -319,7 +318,7 @@ export function createSchemaStandardValidate<TShape extends SchemaInputShape>(
   return async (value: unknown) => {
     const result = await runValidation(coerceShapeInput(fields, value), value, compile)
     if (!result.success) {
-      return { issues: flatToStandardIssues(result.issues) }
+      return { issues: executionIssuesToStandardIssues(result.issues) }
     }
     return { value: result.output as InferSchemaData<TShape> }
   }
@@ -332,7 +331,7 @@ export function createFieldStandardValidate<TOutput>(
   return async (value: unknown) => {
     const result = await runValidation(coerceFieldValue(definition, value), value, compile)
     if (!result.success) {
-      return { issues: flatToStandardIssues(result.issues) }
+      return { issues: executionIssuesToStandardIssues(result.issues) }
     }
     return { value: result.output as TOutput }
   }

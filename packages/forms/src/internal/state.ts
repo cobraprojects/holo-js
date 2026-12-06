@@ -1,3 +1,4 @@
+import { appendFieldPath, isFieldPathWithin, normalizeFieldPath } from '@holo-js/validation/internal/error-bag'
 import { createErrorBag, type ValidationErrorBag } from '@holo-js/validation'
 import type { FormFailurePayload, FormSuccessPayload, SerializedFormSubmission } from '../contracts'
 import { areFormValuesEqual, cloneFormValue, getFormValueAtPath, isPlainFormObject, mergeFormValues, setFormValueAtPath } from './formValues'
@@ -6,13 +7,13 @@ export function collectFormDirtyPaths(current: unknown, initial: unknown, prefix
   if (areFormValuesEqual(current, initial)) return []
   if (Array.isArray(current) && Array.isArray(initial)) {
     const paths = Array.from({ length: Math.max(current.length, initial.length) }, (_, index) =>
-      collectFormDirtyPaths(current[index], initial[index], prefix ? `${prefix}.${index}` : String(index)),
+      collectFormDirtyPaths(current[index], initial[index], appendFieldPath(prefix, index)),
     ).flat()
     return paths.length > 0 ? paths : [prefix]
   }
   if (isPlainFormObject(current) && isPlainFormObject(initial)) {
     return [...new Set([...Object.keys(current), ...Object.keys(initial)])].flatMap(key =>
-      collectFormDirtyPaths(current[key], initial[key], prefix ? `${prefix}.${key}` : key),
+      collectFormDirtyPaths(current[key], initial[key], appendFieldPath(prefix, key)),
     )
   }
   return prefix ? [prefix] : []
@@ -75,12 +76,12 @@ export class FormClientState<TValues, TSuccess = unknown> {
   }
 
   touch(path: string): void {
-    this.touched.add(path)
+    this.touched.add(normalizeFieldPath(path))
   }
 
   edit(path: string, value: unknown): void {
     this.invalidateEffects()
-    setFormValueAtPath(this.values as Record<string, unknown>, path, value)
+    setFormValueAtPath(this.values as Record<string, unknown>, path, cloneFormValue(value))
     this.touch(path)
   }
 
@@ -97,10 +98,9 @@ export class FormClientState<TValues, TSuccess = unknown> {
 
   applyFieldValidation(sequence: number, path: string, errors: Record<string, readonly string[]>): void {
     if (!this.isLatestValidation(sequence)) return
-    const prefix = `${path}.`
-    const merged = Object.fromEntries(Object.entries(this.flattenedErrors).filter(([key]) => key !== path && !key.startsWith(prefix)))
+    const merged = Object.fromEntries(Object.entries(this.flattenedErrors).filter(([key]) => !isFieldPathWithin(key, path)))
     for (const [key, messages] of Object.entries(errors)) {
-      if (key === path || key.startsWith(prefix)) merged[key] = messages
+      if (isFieldPathWithin(key, path)) merged[key] = messages
     }
     this.applyValidation(sequence, merged)
   }

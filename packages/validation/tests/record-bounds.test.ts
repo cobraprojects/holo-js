@@ -2,6 +2,27 @@ import { describe, expect, expectTypeOf, it } from 'vitest'
 import { field, schema, safeParse, validate, type InferValidationSchemaData } from '@holo-js/validation'
 
 describe('record entry bounds', () => {
+  it.each(['max', 'size'] as const)('rejects oversized records before running members for %s', async (rule) => {
+    const visited: string[] = []
+    const contract = schema({ metadata: field.record(field.string().customAsync(async (value) => {
+      visited.push(value)
+      return true
+    }))[rule](1, 'Too many entries.') })
+    const result = await safeParse({ metadata: { color: 'blue', size: 'large' } }, contract)
+    expect(result.valid).toBe(false)
+    expect(result.errors.flatten()).toEqual({ metadata: ['Too many entries.'] })
+    expect(visited).toEqual([])
+    await expect(validate({ metadata: { color: 'blue' } }, contract)).resolves.toEqual({ metadata: { color: 'blue' } })
+    expect(visited).toEqual(['blue'])
+  })
+
+  it('respects transforms before collection limits', async () => {
+    const contract = schema({ metadata: field.record(field.string())
+      .transform(values => Object.fromEntries(Object.entries(values).slice(0, 1)))
+      .size(1) })
+    await expect(validate({ metadata: { color: 'blue', size: 'large' } }, contract)).resolves.toEqual({ metadata: { color: 'blue' } })
+  })
+
   it.each([
     { rule: 'min', limit: 0, expected: [true, true, true] },
     { rule: 'min', limit: 1, expected: [false, true, true] },

@@ -45,7 +45,7 @@ import {
 } from './contracts-support'
 import { readHoloFieldErrors } from '@holo-js/kernel/field-errors'
 import { DEFAULT_VALIDATION_BAG } from './error-bag'
-import { createFieldStandardValidate, createSchemaStandardValidate, flatToStandardIssues, summarizeErrors, validateInternal } from './contracts-runtime'
+import { createFieldStandardValidate, createSchemaStandardValidate, executionIssuesToStandardIssues, summarizeErrors, validateInternal } from './contracts-runtime'
 
 import { makeCompiledFieldSchema, resolveCompiledSchema } from './contracts-compiler'
 import { clearSensitiveInput, DONT_FLASH_FIELDS, stripSensitiveInput } from './sensitive-input'
@@ -491,15 +491,10 @@ function serializeValidationValue(value: unknown): unknown {
     return undefined
   }
 
-  const serialized: Record<string, unknown> = {}
-  for (const [key, item] of Object.entries(value)) {
+  return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
     const next = serializeValidationValue(item)
-    if (typeof next !== 'undefined') {
-      serialized[key] = next
-    }
-  }
-
-  return serialized
+    return typeof next === 'undefined' ? [] : [[key, next]]
+  }))
 }
 
 function isSerializablePlainObject(value: unknown): value is Record<string, unknown> {
@@ -759,5 +754,5 @@ export const validationInternals = {
   stripSensitiveInput,
   throwValidationException,
   issuesToFlat,
-  flatToStandardIssues,
+  executionIssuesToStandardIssues,
 }

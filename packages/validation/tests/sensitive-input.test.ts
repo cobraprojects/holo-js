@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { field, schema, validate, validationInternals } from '../src'
+import { field, schema, validate, validationInternals, ValidationException } from '../src'
 
 async function captureFailure(input: Parameters<typeof validate>[0], definition: Parameters<typeof validate>[1]) {
   try {
@@ -12,6 +12,20 @@ async function captureFailure(input: Parameters<typeof validate>[0], definition:
 }
 
 describe('sensitive input in validation failures', () => {
+  it('does not apply unsafe record keys to serialized failure prototypes', async () => {
+    const input = JSON.parse('{"metadata":{"__proto__":{"admin":true}}}')
+    const error = await captureFailure(input, schema({ metadata: field.record(field.string()) }))
+    expect(error).toBeInstanceOf(ValidationException)
+    if (!(error instanceof ValidationException)) throw error
+    const metadata = error.toJSON().values.metadata
+    expect(metadata).toBeDefined()
+    expect(Object.getPrototypeOf(metadata)).toBe(Object.prototype)
+    if (!metadata || typeof metadata !== 'object') throw new Error('Expected serialized record values.')
+    expect('admin' in metadata).toBe(false)
+    expect(Object.hasOwn(metadata, '__proto__')).toBe(true)
+    expect(Object.hasOwn(Object.prototype, 'admin')).toBe(false)
+  })
+
   it('strips passwords and sensitive fields from thrown failures at every depth', async () => {
     const registration = schema({
       email: field.string().required().email(),

@@ -2,6 +2,28 @@ import { describe, expect, expectTypeOf, it } from 'vitest'
 import { field, schema, safeParse, validate, ValidationException, type InferValidationSchemaData } from '@holo-js/validation'
 
 describe('record validation', () => {
+  it('keeps literal member segments in standard validation issue paths', async () => {
+    const record = field.record(field.record(field.string().required()))
+    await expect(record['~standard'].validate({
+      'a.b': { '': 42 },
+      a: { 'b.': '' },
+    })).resolves.toEqual({
+      issues: [
+        { path: [{ key: 'a.b' }, { key: '' }], message: 'This field must be text.' },
+        { path: [{ key: 'a' }, { key: 'b.' }], message: 'This field is required.' },
+      ],
+    })
+  })
+
+  it('returns issues for invalid members with prototype-named keys', async () => {
+    const record = field.record(field.string())
+    for (const key of ['toString', 'hasOwnProperty', 'valueOf']) {
+      await expect(record['~standard'].validate({ [key]: 42 })).resolves.toEqual({
+        issues: [{ path: [{ key }], message: 'This field must be text.' }],
+      })
+    }
+  })
+
   it('preserves dynamic keys, empty objects and precise inferred output', async () => {
     const contract = schema({ metadata: field.record(field.string()) })
     expectTypeOf<InferValidationSchemaData<typeof contract>>().toEqualTypeOf<{ metadata: Record<string, string> }>()
