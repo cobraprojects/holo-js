@@ -35,6 +35,18 @@ assert.equal(failure.valid, false)
 assert.equal(failure.fail().status, 422)
 assert.ok(failure.errors.first('email'))
 `)),
+      suite.test('exports record validation through the built server and form packages', () => run(`
+import assert from 'node:assert/strict'
+import { validate } from '@holo-js/forms'
+import { field, schema } from '@holo-js/validation'
+const definition = schema({ metadata: field.record(field.string()) })
+const metadata = { color: 'blue', size: 'large' }
+assert.deepEqual(await validate({ metadata }, definition), { metadata })
+const form = new FormData()
+form.set('metadata[color]', 'blue')
+form.set('metadata[size]', 'large')
+assert.deepEqual(await validate(form, definition), { metadata })
+`)),
       suite.test('reports the missing optional package when an app enables throttling', () => run(`
 import assert from 'node:assert/strict'
 import { validate } from '@holo-js/forms'

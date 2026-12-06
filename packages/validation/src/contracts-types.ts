@@ -1,5 +1,5 @@
 const PRIMITIVE_FIELD_KINDS = ['string', 'number', 'boolean', 'date', 'file', 'array'] as const
-export const FIELD_KINDS = [...PRIMITIVE_FIELD_KINDS, 'union'] as const
+export const FIELD_KINDS = [...PRIMITIVE_FIELD_KINDS, 'union', 'record'] as const
 export const SUPPORTED_RULE_FAMILIES = [
   'required',
   'optional',

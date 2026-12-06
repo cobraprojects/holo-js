@@ -1,7 +1,7 @@
 import * as v from 'valibot'
 import { exactSizeAction, digitsAction, minAction, maxAction, asPipeItem, stringSchema, numberSchema, booleanSchema, dateSchema, emailAction, urlAction, uuidAction, integerAction } from './compiler-actions'
 import type { FieldRule, FieldDefinition, SchemaInputShape, SupportedRuleFamily, WebFileLike } from './contracts-types'
-import { assertDigitCount, declaredListLimit, isFieldDefinition, isPlainObject, isValidationFieldBuilderLike, isValidationField, normalizeFieldBuilder, isWebFileLike } from './contracts-support'
+import { assertDigitCount, declaredListLimit, isFieldDefinition, isPlainObject, isSafeRecordInput, isValidationFieldBuilderLike, isValidationField, normalizeFieldBuilder, isWebFileLike } from './contracts-support'
 
 import { confirmationFieldKey, createExecutionNode, createOrderedSchemaFactory, executeCustomRule, createFieldExecutionSchema, createShapeExecutionSchema, usesConfirmationOutput, type ExecutionNode, type FieldExecution, type CompiledSchema } from './contracts-execution'
 import { unionBranchIssue } from './contracts-runtime'
@@ -93,6 +93,27 @@ function makeBaseSchema(definition: FieldDefinition, executionFor?: (dataset: ob
       return dateSchema(definition.typeMessage)
     case 'file':
       return v.custom<WebFileLike>(value => isWebFileLike(value), 'The selected file must be a file.')
+    case 'record': {
+      if (!executionFor || !itemPlan) throw new Error('Validation record execution is missing.')
+      const recordInput = v.custom<Record<string, unknown>>(isSafeRecordInput, 'This field must be an object with safe keys.')
+      return {
+        ...v.unknown(),
+        async: true,
+        async '~run'(dataset, config) {
+          const checked = recordInput['~run'](dataset, config)
+          if (!checked.typed) return checked
+          const node = executionFor(dataset).node
+          const entries = Object.keys(checked.value).map(key => ({
+            key,
+            confirmationKey: definition.item && isFieldDefinition(definition.item) && unionUsesConfirmationOutput(definition.item)
+              ? confirmationFieldKey(key) : undefined,
+            schema: typeof itemPlan.schema === 'function' ? itemPlan.schema(createExecutionNode(node, key)) : itemPlan.schema,
+          }))
+          const compiled = v.objectAsync(compileShapeEntries(entries, node, itemPlan.hasCustomRules))
+          return createShapeExecutionSchema(compiled, node)['~run'](dataset, config)
+        },
+      }
+    }
     case 'union': {
       if (!executionFor) throw new Error('Validation union execution is missing.')
       return {
@@ -248,14 +269,14 @@ function compileFieldPipeline(definition: FieldDefinition, executionFor?: (datas
 
 function compileFieldPlan(definition: FieldDefinition, strict = false): SchemaPlan {
   const item = definition.item
-  const itemPlan = definition.kind !== 'array' ? undefined : !item
+  const itemPlan = definition.kind !== 'array' && definition.kind !== 'record' ? undefined : !item
     ? { schema: v.unknown(), hasCustomRules: false }
     : isFieldDefinition(item) ? compileFieldPlan(item, strict) : compileShapePlan(item, strict)
   const alternatives = definition.alternatives?.map(alternative => compileFieldPlan(alternative, true))
   const hasCustomRules = definition.rules.some(rule => rule.name === 'custom' || rule.name === 'customAsync')
     || (itemPlan?.hasCustomRules ?? false)
     || (alternatives?.some(plan => plan.hasCustomRules) ?? false)
-  const needsExecution = definition.kind === 'array' || definition.kind === 'union'
+  const needsExecution = definition.kind === 'array' || definition.kind === 'record' || definition.kind === 'union'
     || definition.rules.some(rule => rulesRequiringExecution.has(rule.name)
       || (definition.kind === 'file' && (rule.name === 'max' || rule.name === 'size')))
   if (!needsExecution) return { schema: compileFieldPipeline(definition), hasCustomRules }

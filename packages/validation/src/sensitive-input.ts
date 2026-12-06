@@ -34,7 +34,7 @@ function isOmittedDefinition(definition: FieldDefinition, options: StripSensitiv
     return definition.alternatives?.some(alternative => isOmittedDefinition(alternative, options, true)) ?? false
   }
 
-  if (definition.kind !== 'array') return false
+  if (definition.kind !== 'array' && definition.kind !== 'record') return false
   const item = definition.item
   if (isFieldDefinition(item)) return isOmittedDefinition(item, options, includeNestedFields)
   return includeNestedFields && containsOmittedField(item, options)
@@ -56,6 +56,13 @@ function walkArrayItems(
 }
 
 function walkFieldValue(definition: FieldDefinition, value: unknown, options: SensitiveInputWalk): unknown {
+  const item = definition.item
+  if (definition.kind === 'record' && isPlainObject(value) && isFieldDefinition(item)) {
+    return Object.fromEntries(Object.entries(value).flatMap(([key, member]) => {
+      if (DONT_FLASH_FIELD_SET.has(key)) return options.clear ? [[key, clearedValue(member)]] : []
+      return [[key, walkFieldValue(item, member, options)]]
+    }))
+  }
   return definition.kind === 'array' && Array.isArray(value)
     ? walkArrayItems(value, definition.item, options)
     : walkValue(value, undefined, options)

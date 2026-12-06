@@ -330,6 +330,11 @@ export const field = Object.freeze({
     return new ValidationFieldBuilder<WebFileLike>(createField('file'))
   },
   array: arrayField,
+  record<TValueInput extends FieldBuilderInput>(
+    value: TValueInput,
+  ): ValidationFieldBuilder<Record<string, InferFieldOutput<TValueInput>>> {
+    return new ValidationFieldBuilder(createField('record', { item: normalizeFieldBuilder(value).definition }))
+  },
   union<const TAlternatives extends readonly [FieldBuilderInput, FieldBuilderInput, ...FieldBuilderInput[]]>(
     alternatives: TAlternatives,
   ): ValidationFieldBuilder<InferFieldOutput<TAlternatives[number]>> {

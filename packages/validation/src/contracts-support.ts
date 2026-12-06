@@ -18,6 +18,13 @@ import { UNSAFE_PATH_SEGMENTS, buildErrorTree, createErrorBag, createObjectConta
 
 export { buildErrorTree, createErrorBag, isPlainObject }
 
+export function isSafeRecordInput(value: unknown): value is Record<string, unknown> {
+  if (!isPlainObject(value)) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return (prototype === null || prototype === Object.prototype)
+    && Object.keys(value).every(key => !key.split('.').some(segment => UNSAFE_PATH_SEGMENTS.has(segment.trim())))
+}
+
 const repeatedFormValues = new WeakSet<unknown[]>()
 
 
@@ -569,6 +576,12 @@ export function declaredListLimit(definition: FieldDefinition): number | undefin
 
 export function coerceFieldValue(definition: FieldDefinition, value: unknown): unknown {
   if (definition.kind === 'union') return value
+
+  if (definition.kind === 'record') {
+    const item = definition.item
+    if (!isSafeRecordInput(value) || !isFieldDefinition(item)) return value
+    return Object.fromEntries(Object.entries(value).map(([key, member]) => [key, coerceFieldValue(item, member)]))
+  }
 
   if (definition.kind === 'array') {
     if (value === undefined || (value === null && definition.rules.some(rule => rule.name === 'nullable'))) {

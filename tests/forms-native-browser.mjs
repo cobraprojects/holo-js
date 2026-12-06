@@ -39,6 +39,18 @@ globalThis.mountInvitation = () => {
   document.body.append(container)
   createRoot(container).render(createElement(Invitation))
 }
+globalThis.submitRecordForm = async () => {
+  const definition = schema({ metadata: field.record(field.string().required()) })
+  const form = createFormClient(definition, {
+    initialValues: { metadata: { color: 'blue' } },
+    submitter: ({ values, formData }) => ({ ok: true, status: 200, data: { values, entries: Object.fromEntries(formData) } }),
+  })
+  await form.setValue('metadata', { color: '', size: 'large' })
+  const invalid = await form.submit()
+  const error = form.errors.first('metadata.color')
+  await form.setValue('metadata', { color: 'green', size: 'large' })
+  return { invalid: invalid.valid, error, submitted: await form.submit() }
+}
 globalThis.submitEndpointForm = async (apiUrl) => {
   const form = createFormClient(schema({ email: field.string().required().email() }), {
     action: apiUrl + '/contact', credentials: 'include', csrf: { endpoint: apiUrl + '/csrf' },
@@ -141,6 +153,23 @@ const browser = await chromium.launch({ headless: true })
 
 try {
   await test('forms use native browser cookies and native FormData', { concurrency: 3 }, async suite => {
+    await suite.test('validates dynamic records and serializes their members in the browser', async () => {
+      const page = await browser.newPage()
+      try {
+        await page.goto(url)
+        await page.waitForFunction(() => typeof globalThis.submitRecordForm === 'function')
+        const result = await page.evaluate(() => globalThis.submitRecordForm())
+        assert.equal(result.invalid, false)
+        assert.equal(result.error, 'This field is required.')
+        assert.equal(result.submitted.ok, true)
+        assert.deepEqual(result.submitted.data, {
+          values: { metadata: { color: 'green', size: 'large' } },
+          entries: { 'metadata.color': 'green', 'metadata.size': 'large' },
+        })
+      } finally {
+        await page.close()
+      }
+    })
     await suite.test('defers currentPassword to the server without skipping other browser rules', async () => {
       const page = await browser.newPage()
       try {
