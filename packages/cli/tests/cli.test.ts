@@ -6668,6 +6668,8 @@ export default defineSeeder({ name: 'posts', async run() { await listPosts() } }
   it.each([
     ['missing file', "import { broken } from './missing-helper'", 'Could not resolve "./missing-helper"'],
     ['missing export', "import { broken } from './helper'", 'for import "broken"'],
+    ['missing external export', "import { missingBootstrapExport as broken } from '@holo-js/db'", "does not provide an export named 'missingBootstrapExport'"],
+    ['missing external package', "import { broken } from 'missing-bootstrap-package'", "Cannot find package 'missing-bootstrap-package'"],
   ])('reports a genuine %s while discovery awaits the Generated schema', async (_scenario, brokenImport, errorMessage) => {
     const projectRoot = await createTempProject()
     tempDirs.push(projectRoot)

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, dirname, extname, join, relative, resolve } from 'node:path'
@@ -168,6 +168,20 @@ export async function bundleProjectModule(
   return { path: bundle.paths[0]!, sources: bundle.sources[0]!, cleanup: bundle.cleanup }
 }
 
+async function validateDeferredImports(sources: BundleSources, schemaImportPath: string): Promise<void> {
+  const { default: ts } = await import('typescript')
+  const sourceFile = ts.createSourceFile(sources.path, await readFile(sources.path, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const imports = sourceFile.statements.filter((statement) => {
+    if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) return false
+    return statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
+      && statement.moduleSpecifier.text !== schemaImportPath
+  }).map(statement => statement.getText(sourceFile)).join('\n')
+  if (!imports) return
+  const path = join(dirname(sources.path), `${basename(sources.path, '.mjs')}.imports.mjs`)
+  await writeFile(path, imports)
+  await importBundledProjectModule({ ...sources, path })
+}
+
 export async function bundleProjectModules(
   projectRoot: string,
   entryPaths: readonly string[],
@@ -215,14 +229,19 @@ export async function bundleProjectModules(
     }))
 
     const paths = outputNames.map(name => join(outdir, `${name}.mjs`))
-    return {
-      paths,
-      deferredPaths: new Set(entryPaths.filter((_entryPath, index) => result.metafile.outputs[toPosixPath(relative(projectRoot, paths[index]!))]?.imports.some(
-        entry => entry.external && resolve(outdir, entry.path) === pendingGeneratedSchemaPath,
-      ))),
-      sources: paths.map((path, index) => bundleSourceInternals.collectBundleSources(projectRoot, result.metafile, path, canonicalEntryPaths[index])),
-      cleanup,
+    const sources = paths.map((path, index) => bundleSourceInternals.collectBundleSources(projectRoot, result.metafile, path, canonicalEntryPaths[index]))
+    const deferredPaths = new Set<string>()
+    if (pendingGeneratedSchemaPath) {
+      for (const [index, entryPath] of entryPaths.entries()) {
+        const schemaImport = result.metafile.outputs[toPosixPath(relative(projectRoot, paths[index]!))]?.imports.find(
+          entry => entry.external && resolve(outdir, entry.path) === pendingGeneratedSchemaPath,
+        )
+        if (!schemaImport) continue
+        await validateDeferredImports(sources[index]!, schemaImport.path)
+        deferredPaths.add(entryPath)
+      }
     }
+    return { paths, sources, deferredPaths, cleanup }
   } catch (error) {
     await cleanup()
 
