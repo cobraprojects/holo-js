@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { basename, dirname, extname, join, resolve } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { build, type Plugin } from 'esbuild'
 import type { BundleSources } from '@holo-js/core'
@@ -16,6 +16,7 @@ import {
   APP_CONFIG_FILE_NAMES,
   CLI_RUNTIME_ROOT,
   pathExists,
+  toPosixPath,
 } from './shared'
 
 function createHoloPackageBundlerPlugin(projectRoot: string): Plugin {
@@ -146,7 +147,17 @@ export async function isModulePackage(projectRoot: string): Promise<boolean> {
   }
 }
 
-type ProjectBundleOptions = { bundleDependencies?: boolean, external?: readonly string[] }
+type ProjectBundleOptions = {
+  bundleDependencies?: boolean
+  external?: readonly string[]
+  pendingGeneratedSchemaPath?: string
+}
+
+export class PendingGeneratedSchemaError extends Error {
+  constructor(entryPath: string) {
+    super(`Cannot discover "${entryPath}" until migrations populate the Generated schema.`)
+  }
+}
 
 export async function bundleProjectModule(
   projectRoot: string,
@@ -161,8 +172,14 @@ export async function bundleProjectModules(
   projectRoot: string,
   entryPaths: readonly string[],
   options: ProjectBundleOptions = {},
-): Promise<{ paths: readonly string[], sources: readonly BundleSources[], cleanup(): Promise<void> }> {
-  if (entryPaths.length === 0) return { paths: [], sources: [], async cleanup() {} }
+): Promise<{ paths: readonly string[], sources: readonly BundleSources[], deferredPaths: ReadonlySet<string>, cleanup(): Promise<void> }> {
+  if (entryPaths.length === 0) return { paths: [], sources: [], deferredPaths: new Set(), async cleanup() {} }
+  const canonicalRoot = await realpath(projectRoot)
+  const canonicalEntryPaths = canonicalRoot === projectRoot ? entryPaths : await Promise.all(entryPaths.map(path => realpath(path)))
+  projectRoot = canonicalRoot
+  const pendingGeneratedSchemaPath = options.pendingGeneratedSchemaPath
+    ? await realpath(options.pendingGeneratedSchemaPath).catch(() => options.pendingGeneratedSchemaPath)
+    : undefined
   const runtimeTempRoot = join(projectRoot, CLI_RUNTIME_ROOT)
   await mkdir(runtimeTempRoot, { recursive: true })
   const tempDir = await mkdtemp(join(runtimeTempRoot, 'bundle-'))
@@ -178,7 +195,7 @@ export async function bundleProjectModules(
     const result = await projectTsconfigInternals.withLoaderTsconfig(projectRoot, tsconfigPath => build({
       absWorkingDir: projectRoot,
       bundle: true,
-      entryPoints: entryPaths.map((entryPath, index) => ({ in: entryPath, out: outputNames[index]! })),
+      entryPoints: canonicalEntryPaths.map((entryPath, index) => ({ in: entryPath, out: outputNames[index]! })),
       outdir,
       outExtension: { '.js': '.mjs' },
       format: 'esm',
@@ -194,13 +211,16 @@ export async function bundleProjectModules(
         createHoloPackageBundlerPlugin(projectRoot),
         ...(options.bundleDependencies ? [] : [packageSubpathResolutionInternals.createPackageSubpathResolutionPlugin()]),
       ],
-      external: [...(options.external ?? [])],
+      external: [...(options.external ?? []), ...(pendingGeneratedSchemaPath ? [pendingGeneratedSchemaPath] : [])],
     }))
 
     const paths = outputNames.map(name => join(outdir, `${name}.mjs`))
     return {
       paths,
-      sources: paths.map((path, index) => bundleSourceInternals.collectBundleSources(projectRoot, result.metafile, path, entryPaths[index])),
+      deferredPaths: new Set(entryPaths.filter((_entryPath, index) => result.metafile.outputs[toPosixPath(relative(projectRoot, paths[index]!))]?.imports.some(
+        entry => entry.external && resolve(outdir, entry.path) === pendingGeneratedSchemaPath,
+      ))),
+      sources: paths.map((path, index) => bundleSourceInternals.collectBundleSources(projectRoot, result.metafile, path, canonicalEntryPaths[index])),
       cleanup,
     }
   } catch (error) {
@@ -240,17 +260,20 @@ export interface ProjectModuleBatch {
   cleanup(): Promise<void>
 }
 
-export function createProjectModuleBatch(projectRoot: string): ProjectModuleBatch {
+export function createProjectModuleBatch(projectRoot: string, pendingGeneratedSchemaPath?: string): ProjectModuleBatch {
   const bundledSources = new Map<string, BundleSources>()
+  const deferredPaths = new Set<string>()
   const cleanups: Array<() => Promise<void>> = []
 
   return {
     async bundle(entryPaths) {
-      const bundle = await bundleProjectModules(projectRoot, entryPaths)
+      const bundle = await bundleProjectModules(projectRoot, entryPaths, { pendingGeneratedSchemaPath })
+      for (const path of bundle.deferredPaths) deferredPaths.add(path)
       cleanups.push(bundle.cleanup)
       entryPaths.forEach((entryPath, index) => bundledSources.set(entryPath, bundle.sources[index]!))
     },
     async import(entryPath) {
+      if (deferredPaths.has(entryPath)) throw new PendingGeneratedSchemaError(entryPath)
       const sources = bundledSources.get(entryPath)
       if (!sources) throw new Error(`${entryPath} was not bundled.`)
       return await importBundledProjectModule(sources)

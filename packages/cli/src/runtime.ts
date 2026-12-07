@@ -94,9 +94,9 @@ export async function getRuntimeEnvironment(projectRoot: string, kind: RuntimeCo
   try {
     return {
       project,
-      bundledModels: await bundleRuntimeEntries(projectRoot, sources.models, bundled),
-      bundledMigrations: await bundleRuntimeEntries(projectRoot, sources.migrations, bundled),
-      bundledSeeders: await bundleRuntimeEntries(projectRoot, sources.seeders, bundled),
+      bundledModels: await bundleRuntimeEntries(projectRoot, kind === 'prune' || kind === 'media:regenerate' ? sources.models : [], bundled),
+      bundledMigrations: await bundleRuntimeEntries(projectRoot, isSchemaChangingKind(kind) ? sources.migrations : [], bundled),
+      bundledSeeders: await bundleRuntimeEntries(projectRoot, kind === 'seed' ? sources.seeders : [], bundled),
       cleanup,
     }
   } catch (error) {

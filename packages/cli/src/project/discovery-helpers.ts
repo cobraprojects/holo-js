@@ -4,7 +4,7 @@ import type { loadConfigDirectory } from '@holo-js/config'
 import type { MigrationDefinition, SeederDefinition } from '@holo-js/db'
 import type { NormalizedHoloProjectConfig } from '@holo-js/kernel'
 import type { HoloAppCommand } from '../types'
-import { importProjectModule, readTextFile } from './runtime'
+import { importProjectModule, PendingGeneratedSchemaError, readTextFile } from './runtime'
 import {
   COMMAND_FILE_PATTERN,
   MIGRATION_NAME_PATTERN,
@@ -237,7 +237,7 @@ export function collectModelDateColumns(definition: CliModelReference['definitio
 }
 
 export function isUnresolvedModelSchemaError(error: unknown): boolean {
-  return error instanceof Error
+  return error instanceof PendingGeneratedSchemaError || error instanceof Error
     && (error.message.includes('is not present in the Generated schema')
       || ('code' in error && error.code === 'SCHEMA_ERROR'
         && /^Table ".+" does not define a primary key column\.$/.test(error.message)))
