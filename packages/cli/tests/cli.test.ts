@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { loadConfigDirectory } from '@holo-js/config'
 import { initializeHolo } from '@holo-js/core'
-import { DB, TableQueryBuilder, createDatabase, createDialect, createSchemaService, generateMigrationTemplate } from '@holo-js/db'
+import { DB, TableQueryBuilder, createDatabase, createDialect, createSchemaService, generateMigrationTemplate, renderGeneratedSchemaPlaceholder } from '@holo-js/db'
 import { createSQLiteAdapter } from '../../db-sqlite/src'
 import { createPostgresAdapter } from '../../db-postgres/src'
 import { createMySQLAdapter } from '../../db-mysql/src'
@@ -6557,6 +6557,140 @@ export default defineModel('users', { name: 'User', fillable: ['email'] })
       }, 60000)
     }
   }
+
+  for (const database of schemaSourceDatabases) {
+    it.skipIf(!database.enabled)(`bootstraps generated table imports through prepare, migrate and seed on ${database.driver}`, async () => {
+      const projectRoot = await createTempProject()
+      tempDirs.push(projectRoot)
+      const databaseName = `holo_bootstrap_${randomUUID().replaceAll('-', '')}`
+      await writeProjectFile(projectRoot, 'config/database.ts', `
+import { defineDatabaseConfig } from '@holo-js/db'
+export default defineDatabaseConfig({ connections: { default: ${JSON.stringify(database.connection(databaseName))} } })
+`)
+      await writeProjectFile(projectRoot, '.holo-js/generated/schema.generated.ts', renderGeneratedSchemaPlaceholder())
+      await writeProjectFile(projectRoot, 'server/db/migrations/2026_01_01_000001_create_posts.ts', `
+import { defineMigration } from '@holo-js/db'
+export default defineMigration({
+  async up({ schema }) {
+    await schema.createTable('posts', table => {
+      table.id()
+      table.string('title')
+    })
+  },
+})
+`)
+      await writeProjectFile(projectRoot, 'server/lib/posts.ts', `
+import { DB } from '@holo-js/db'
+import { posts } from '../../.holo-js/generated/schema.generated'
+export async function listPosts() {
+  return DB.table(posts).get()
+}
+`)
+      await writeProjectFile(projectRoot, 'server/db/seeders/PostsSeeder.ts', `
+import { defineSeeder, DB } from '@holo-js/db'
+import { listPosts } from '../../lib/posts'
+export default defineSeeder({
+  name: 'posts',
+  async run() {
+    await DB.table('posts').insert({ title: 'First post' })
+    console.log(JSON.stringify(await listPosts()))
+  },
+})
+`)
+      await writeProjectFile(projectRoot, 'server/jobs/ListPosts.ts', `
+import { defineJob } from '@holo-js/queue'
+import { listPosts } from '../lib/posts'
+export default defineJob({ async handle() { await listPosts() } })
+`)
+      await writeProjectFile(projectRoot, 'server/commands/list-posts.ts', `
+import { defineCommand } from '@holo-js/cli'
+import { listPosts } from '../lib/posts'
+export default defineCommand({
+  name: 'posts:list',
+  description: 'List posts',
+  async run({ withRuntime }) {
+    await withRuntime(async () => console.log(JSON.stringify(await listPosts())))
+  },
+})
+`)
+      await database.create(databaseName)
+      try {
+        const prepared = runCliProcess(projectRoot, ['prepare'])
+        expect(prepared.status, prepared.stderr || prepared.stdout).toBe(0)
+        const migrated = runCliProcess(projectRoot, ['migrate'])
+        expect(migrated.status, migrated.stderr || migrated.stdout).toBe(0)
+        for (const generated of await readGeneratedSchemaFiles(projectRoot)) {
+          expect(generatedTableNames(generated)).toEqual(['posts'])
+          expect(generated).toContain('"title": column.string()')
+        }
+        const seeded = runCliProcess(projectRoot, ['seed', '--force'])
+        expect(seeded.status, seeded.stderr || seeded.stdout).toBe(0)
+        expect(seeded.stdout).toContain('"title":"First post"')
+        expect(seeded.stdout).toContain('  posts')
+        const listed = runCliProcess(projectRoot, ['posts:list'])
+        expect(listed.status, listed.stderr || listed.stdout).toBe(0)
+        expect(listed.stdout).toContain('"title":"First post"')
+        await writeProjectFile(projectRoot, 'server/lib/posts.ts', `
+import { DB } from '@holo-js/db'
+import { missingPosts } from '../../.holo-js/generated/schema.generated'
+export async function listPosts() { return DB.table(missingPosts).get() }
+`)
+        const invalid = runCliProcess(projectRoot, ['prepare'])
+        expect(invalid.status).toBe(1)
+        expect(invalid.stderr).toContain('for import "missingPosts"')
+      } finally {
+        await database.drop(databaseName)
+      }
+    }, 60_000)
+  }
+
+  it('prepares generated table imports through a symlinked project root', async () => {
+    const projectRoot = await createTempProject()
+    tempDirs.push(projectRoot)
+    const linksRoot = await mkdtemp(join(tmpdir(), 'holo-project-links-'))
+    tempDirs.push(linksRoot)
+    const projectAlias = join(linksRoot, 'project')
+    await symlink(projectRoot, projectAlias, 'dir')
+    await writeProjectFile(projectRoot, '.holo-js/generated/schema.generated.ts', renderGeneratedSchemaPlaceholder())
+    await writeProjectFile(projectRoot, 'server/lib/posts.ts', `
+import { DB } from '@holo-js/db'
+import { posts } from '../../.holo-js/generated/schema.generated'
+export async function listPosts() { return DB.table(posts).get() }
+`)
+    await writeProjectFile(projectRoot, 'server/db/seeders/PostsSeeder.ts', `
+import { defineSeeder } from '@holo-js/db'
+import { listPosts } from '../../lib/posts'
+export default defineSeeder({ name: 'posts', async run() { await listPosts() } })
+`)
+    await expect(prepareProjectSchema(projectAlias)).resolves.toBeDefined()
+  }, 30_000)
+
+  it.each([
+    ['missing file', "import { broken } from './missing-helper'", 'Could not resolve "./missing-helper"'],
+    ['missing export', "import { broken } from './helper'", 'for import "broken"'],
+    ['missing external export', "import { missingBootstrapExport as broken } from '@holo-js/db'", "does not provide an export named 'missingBootstrapExport'"],
+    ['missing external package', "import { broken } from 'missing-bootstrap-package'", "Cannot find package 'missing-bootstrap-package'"],
+  ])('reports a genuine %s while discovery awaits the Generated schema', async (_scenario, brokenImport, errorMessage) => {
+    const projectRoot = await createTempProject()
+    tempDirs.push(projectRoot)
+    await writeProjectFile(projectRoot, '.holo-js/generated/schema.generated.ts', renderGeneratedSchemaPlaceholder())
+    await writeProjectFile(projectRoot, 'server/lib/helper.ts', 'export const valid = true')
+    await writeProjectFile(projectRoot, 'server/lib/posts.ts', `
+import { posts } from '../../.holo-js/generated/schema.generated'
+${brokenImport}
+export function listPosts() { return [posts, broken] }
+`)
+    await writeProjectFile(projectRoot, 'server/db/seeders/PostsSeeder.ts', `
+import { defineSeeder } from '@holo-js/db'
+import { listPosts } from '../../lib/posts'
+export default defineSeeder({ name: 'posts', async run() { listPosts() } })
+`)
+    for (const command of ['prepare', 'migrate']) {
+      const result = runCliProcess(projectRoot, [command])
+      expect(result.status, command).toBe(1)
+      expect(result.stderr, command).toContain(errorMessage)
+    }
+  }, 30_000)
 
   it('discards a 0.5 Generated schema that fails to load and finishes holo prepare with a notice', async () => {
     const projectRoot = await createTempProject()

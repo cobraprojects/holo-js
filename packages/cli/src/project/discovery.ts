@@ -159,11 +159,20 @@ export async function prepareProjectDiscovery(
   config: NormalizedHoloProjectConfig = normalizeHoloProjectConfig(),
   prepareFramework = true,
 ): Promise<GeneratedProjectRegistry> {
-  const modules = createProjectModuleBatch(projectRoot)
+  const generatedSchemaPath = resolve(projectRoot, config.paths.generatedSchema)
+  const schemaModules = createProjectModuleBatch(projectRoot)
+  let modules: ProjectModuleBatch | undefined
   try {
+    if (await pathExists(generatedSchemaPath)) {
+      await schemaModules.bundle([generatedSchemaPath])
+      await importGeneratedSchema(projectRoot, generatedSchemaPath, schemaModules)
+    }
+    const schemaSource = await readFile(generatedSchemaPath, 'utf8').catch(() => undefined)
+    const pendingSchema = schemaSource === undefined || schemaSource.trim() === renderGeneratedSchemaPlaceholder().trim()
+    modules = createProjectModuleBatch(projectRoot, pendingSchema ? generatedSchemaPath : undefined)
     return await discoverProjectRegistry(projectRoot, config, prepareFramework, modules)
   } finally {
-    await modules.cleanup()
+    await Promise.all([schemaModules.cleanup(), modules?.cleanup()])
   }
 }
 
@@ -261,8 +270,6 @@ async function discoverProjectRegistry(
   const channelsRoot = resolve(projectRoot, channelsPath)
   const policiesRoot = resolve(projectRoot, config.paths.authorizationPolicies ?? 'server/policies')
   const abilitiesRoot = resolve(projectRoot, config.paths.authorizationAbilities ?? 'server/abilities')
-  const generatedSchemaPath = resolve(projectRoot, config.paths.generatedSchema)
-
   const [modelFiles, migrationFiles, seederFiles, commandFiles, jobFiles, eventFiles, listenerFiles, broadcastFiles, channelFiles] = await Promise.all([
     collectFiles(modelsRoot),
     collectFiles(migrationsRoot),
@@ -278,9 +285,7 @@ async function discoverProjectRegistry(
     collectFiles(policiesRoot),
     collectFiles(abilitiesRoot),
   ])
-  const hasGeneratedSchema = await pathExists(generatedSchemaPath)
   await modules.bundle([
-    ...(hasGeneratedSchema ? [generatedSchemaPath] : []),
     ...modelFiles,
     ...seederFiles,
     ...jobFiles,
@@ -291,9 +296,6 @@ async function discoverProjectRegistry(
     ...policyFiles,
     ...abilityFiles,
   ])
-  if (hasGeneratedSchema) {
-    await importGeneratedSchema(projectRoot, generatedSchemaPath, modules)
-  }
   const commandBundleErrors = await bundleCommandModules(modules, commandFiles)
 
   const models = await discoverModels(
